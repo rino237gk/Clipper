@@ -1,0 +1,30 @@
+[package]
+name = "clipper"
+version = "0.1.0"
+edition = "2021"
+description = "Aplikasi desktop ringan untuk mengunduh video atau potongan bagian YouTube menggunakan yt-dlp, ffmpeg, dan deno"
+
+[[bin]]
+name = "clipper"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "macros", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+futures-util = "0.3"
+rfd = "0.15"
+arboard = "3"
+directories = "6"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+which = "7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
