@@ -18,7 +18,9 @@ const DENO_WINDOWS_ZIP_URL: &str =
     "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip";
 const YTDLP_WINDOWS_EXE_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const FFMPEG_WINDOWS_ZIP_URL: &str =
+const FFMPEG_STABLE_ZIP_URL: &str =
+    "https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip";
+const FFMPEG_FALLBACK_ZIP_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 const WHISPER_RELEASES_API_URL: &str =
     "https://api.github.com/repos/ggml-org/whisper.cpp/releases?per_page=20";
@@ -72,12 +74,62 @@ impl GpuEncoder {
         }
     }
 
+    #[cfg(test)]
     pub fn ffmpeg_codec(self) -> &'static str {
         match self {
             GpuEncoder::Nvenc => "h264_nvenc",
             GpuEncoder::Amf => "h264_amf",
             GpuEncoder::Qsv => "h264_qsv",
             GpuEncoder::Cpu => "libx264",
+        }
+    }
+
+    pub fn ffmpeg_video_only_args(self) -> &'static [&'static str] {
+        match self {
+            GpuEncoder::Nvenc => &[
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p4",
+                "-cq",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            GpuEncoder::Amf => &[
+                "-c:v",
+                "h264_amf",
+                "-quality",
+                "balanced",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                "20",
+                "-qp_p",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            GpuEncoder::Qsv => &[
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "medium",
+                "-global_quality",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            GpuEncoder::Cpu => &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-pix_fmt",
+                "yuv420p",
+            ],
         }
     }
 
@@ -183,14 +235,9 @@ pub fn detect_gpu_encoders(ffmpeg_path: &Path) -> Vec<GpuEncoder> {
             "color=c=black:s=256x256:d=0.1",
             "-frames:v",
             "1",
-            "-c:v",
-            enc.ffmpeg_codec(),
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "null",
-            "-",
-        ]);
+        ])
+        .args(enc.ffmpeg_video_only_args())
+        .args(["-f", "null", "-"]);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -242,6 +289,7 @@ pub struct ToolsState {
     pub ytdlp: ToolStatus,
     pub ytdlp_outdated: bool,
     pub ffmpeg: ToolStatus,
+    pub ffmpeg_known_bug: bool,
     pub deno: ToolStatus,
     pub whisper: ToolStatus,
     pub whisper_model: ToolStatus,
@@ -329,11 +377,13 @@ impl ToolsState {
         );
 
         let ytdlp_outdated = is_ytdlp_outdated(&ytdlp);
+        let ffmpeg_known_bug = is_ffmpeg_8_1_buggy(&ffmpeg);
 
         Self {
             ytdlp,
             ytdlp_outdated,
             ffmpeg,
+            ffmpeg_known_bug,
             deno,
             whisper,
             whisper_model,
@@ -581,6 +631,25 @@ fn is_ytdlp_outdated_at(status: &ToolStatus, now_days: i64) -> bool {
         return false;
     };
     now_days - ver_days > YTDLP_OUTDATED_DAYS
+}
+
+/// Returns `true` when `ffmpeg` is an 8.1.x build known to hang or emit 1KB corrupt clips on `--download-sections`.
+pub fn is_ffmpeg_8_1_buggy(status: &ToolStatus) -> bool {
+    if !status.found {
+        return false;
+    }
+    let Some(ver) = status.version.as_deref() else {
+        return false;
+    };
+    let trimmed = ver.trim();
+    let token = trimmed
+        .strip_prefix("ffmpeg version ")
+        .unwrap_or(trimmed)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(['n', 'N']);
+    token == "8.1" || token.starts_with("8.1.") || token.starts_with("8.1-")
 }
 
 /// Progress update emitted during 1-click tool installation or updates.
@@ -941,13 +1010,26 @@ pub async fn install_ffmpeg(
     let target_ffmpeg = bin_dir.join("ffmpeg.exe");
     let target_ffprobe = bin_dir.join("ffprobe.exe");
 
-    download_to_temp_file_with_progress(
-        FFMPEG_WINDOWS_ZIP_URL,
-        "FFmpeg",
+    if let Err(primary_err) = download_to_temp_file_with_progress(
+        FFMPEG_STABLE_ZIP_URL,
+        "FFmpeg 8.0.1 Stabil",
         &zip_tmp,
         &progress_tx,
     )
-    .await?;
+    .await
+    {
+        let _ = std::fs::remove_file(&zip_tmp);
+        let _ = progress_tx.send(ToolInstallProgress::Status(format!(
+            "Mirror 8.0.1 gagal ({primary_err}), mencoba server cadangan..."
+        )));
+        download_to_temp_file_with_progress(
+            FFMPEG_FALLBACK_ZIP_URL,
+            "FFmpeg",
+            &zip_tmp,
+            &progress_tx,
+        )
+        .await?;
+    }
 
     let _ = progress_tx.send(ToolInstallProgress::Status(
         "Mengekstrak ffmpeg.exe...".to_string(),
@@ -1391,6 +1473,41 @@ mod tests {
             .ffmpeg_output_args()
             .is_some_and(|s| s.starts_with("ffmpeg_o:") && s.contains("h264_qsv")));
         assert_eq!(GpuEncoder::Cpu.ffmpeg_output_args(), None);
+
+        for enc in [
+            GpuEncoder::Nvenc,
+            GpuEncoder::Amf,
+            GpuEncoder::Qsv,
+            GpuEncoder::Cpu,
+        ] {
+            let vo = enc.ffmpeg_video_only_args();
+            assert!(vo.contains(&enc.ffmpeg_codec()));
+            assert!(vo.contains(&"yuv420p"));
+            assert!(!vo.contains(&"-c:a"));
+        }
+    }
+
+    #[test]
+    fn test_is_ffmpeg_8_1_buggy() {
+        let ver = |v: &str| ToolStatus {
+            found: true,
+            path: None,
+            version: Some(v.to_string()),
+        };
+        assert!(is_ffmpeg_8_1_buggy(&ver(
+            "ffmpeg version 8.1-essentials_build-www.gyan.dev"
+        )));
+        assert!(is_ffmpeg_8_1_buggy(&ver("ffmpeg version 8.1.1-full_build")));
+        assert!(is_ffmpeg_8_1_buggy(&ver("8.1")));
+        assert!(is_ffmpeg_8_1_buggy(&ver("ffmpeg version n8.1-12-gabc123")));
+
+        assert!(!is_ffmpeg_8_1_buggy(&ver(
+            "ffmpeg version 8.0.1-essentials_build-www.gyan.dev"
+        )));
+        assert!(!is_ffmpeg_8_1_buggy(&ver("ffmpeg version 8.10.0")));
+        assert!(!is_ffmpeg_8_1_buggy(&ver("ffmpeg version 7.1.1")));
+        assert!(!is_ffmpeg_8_1_buggy(&ver("ffmpeg version 9.0")));
+        assert!(!is_ffmpeg_8_1_buggy(&ToolStatus::default()));
     }
 
     #[test]

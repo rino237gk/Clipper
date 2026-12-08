@@ -1717,8 +1717,11 @@ impl ClipperApp {
                 });
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    let has_warning =
-                        !self.tools.ytdlp.found || self.tools.ytdlp_outdated || !self.tools.ffmpeg.found || !self.tools.deno.found;
+                    let has_warning = !self.tools.ytdlp.found
+                        || self.tools.ytdlp_outdated
+                        || !self.tools.ffmpeg.found
+                        || self.tools.ffmpeg_known_bug
+                        || !self.tools.deno.found;
                     if nav_rail_item(
                         ui,
                         &self.assets.nav_settings,
@@ -1788,7 +1791,7 @@ impl ClipperApp {
                                     ui,
                                     "yt-dlp",
                                     &self.tools.ytdlp,
-                                    self.tools.ytdlp_outdated,
+                                    self.tools.ytdlp_outdated.then_some("versi lama"),
                                     &mut self.show_settings,
                                     pal,
                                 );
@@ -1796,7 +1799,7 @@ impl ClipperApp {
                                     ui,
                                     "ffmpeg",
                                     &self.tools.ffmpeg,
-                                    false,
+                                    self.tools.ffmpeg_known_bug.then_some("bug 8.1"),
                                     &mut self.show_settings,
                                     pal,
                                 );
@@ -1804,7 +1807,7 @@ impl ClipperApp {
                                     ui,
                                     "deno",
                                     &self.tools.deno,
-                                    false,
+                                    None,
                                     &mut self.show_settings,
                                     pal,
                                 );
@@ -1878,7 +1881,7 @@ impl ClipperApp {
     }
 
     fn render_tool_alert_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
-        let needs_ffmpeg = !self.tools.ffmpeg.found;
+        let needs_ffmpeg = !self.tools.ffmpeg.found || self.tools.ffmpeg_known_bug;
         let needs_ytdlp = !self.tools.ytdlp.found || self.tools.ytdlp_outdated;
         let needs_deno = !self.tools.deno.found;
 
@@ -1886,7 +1889,7 @@ impl ClipperApp {
             return;
         }
 
-        let border_color = if needs_ffmpeg || !self.tools.ytdlp.found {
+        let border_color = if !self.tools.ffmpeg.found || !self.tools.ytdlp.found {
             STATUS_RED
         } else {
             STATUS_AMBER
@@ -1907,9 +1910,16 @@ impl ClipperApp {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        if needs_ffmpeg {
+                        if !self.tools.ffmpeg.found {
                             ui.label(
                                 RichText::new("ffmpeg belum terdeteksi — diperlukan untuk memotong & menggabungkan video.")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                        } else if self.tools.ffmpeg_known_bug {
+                            ui.label(
+                                RichText::new("FFmpeg 8.1 terdeteksi — versi ini sering macet saat memotong bagian video YouTube. Pasang FFmpeg 8.0.1 stabil (1 klik).")
                                     .size(12.5)
                                     .strong()
                                     .color(pal.text),
@@ -1943,9 +1953,14 @@ impl ClipperApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if needs_ffmpeg {
+                            let ff_label = if self.tools.ffmpeg_known_bug {
+                                "Pasang FFmpeg 8.0.1 Stabil"
+                            } else {
+                                "Pasang FFmpeg Otomatis"
+                            };
                             if self.installing_ffmpeg {
                                 ui.spinner();
-                            } else if ui.add(lime_button("Pasang FFmpeg Otomatis")).clicked() {
+                            } else if ui.add(lime_button(ff_label)).clicked() {
                                 self.start_install_ffmpeg(ctx);
                             }
                         }
@@ -4890,7 +4905,7 @@ impl ClipperApp {
                         "yt-dlp",
                         &self.assets.tool_ytdlp,
                         &self.tools.ytdlp,
-                        self.tools.ytdlp_outdated,
+                        self.tools.ytdlp_outdated.then_some("versi lama"),
                         &mut self.config.custom_ytdlp,
                         pal,
                     );
@@ -4900,7 +4915,7 @@ impl ClipperApp {
                         "ffmpeg",
                         &self.assets.tool_ffmpeg,
                         &self.tools.ffmpeg,
-                        false,
+                        self.tools.ffmpeg_known_bug.then_some("bug 8.1"),
                         &mut self.config.custom_ffmpeg,
                         pal,
                     );
@@ -4910,7 +4925,7 @@ impl ClipperApp {
                         "deno",
                         &self.assets.tool_deno,
                         &self.tools.deno,
-                        false,
+                        None,
                         &mut self.config.custom_deno,
                         pal,
                     );
@@ -5285,11 +5300,16 @@ impl ClipperApp {
                                 self.start_update_ytdlp(ctx);
                             }
                         }
-                        if !self.tools.ffmpeg.found {
+                        if !self.tools.ffmpeg.found || self.tools.ffmpeg_known_bug {
+                            let ff_label = if self.tools.ffmpeg_known_bug {
+                                "Pasang FFmpeg 8.0.1 Stabil"
+                            } else {
+                                "Pasang FFmpeg Otomatis"
+                            };
                             if self.installing_ffmpeg {
                                 ui.spinner();
                                 ui.label(&self.ffmpeg_install_status);
-                            } else if ui.add(lime_button("Pasang FFmpeg Otomatis")).clicked() {
+                            } else if ui.add(lime_button(ff_label)).clicked() {
                                 self.start_install_ffmpeg(ctx);
                             }
                         }
@@ -5302,6 +5322,15 @@ impl ClipperApp {
                             }
                         }
                     });
+
+                    if self.tools.ffmpeg_known_bug && !self.installing_ffmpeg {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Catatan: FFmpeg 8.1 terdeteksi — versi ini sering macet atau menghasilkan file rusak saat memotong video YouTube (--download-sections). Klik \"Pasang FFmpeg 8.0.1 Stabil\" di atas untuk memperbaikinya.")
+                                .color(STATUS_AMBER)
+                                .size(12.0),
+                        );
+                    }
 
                     if self.tools.ytdlp_outdated && !self.updating_ytdlp {
                         ui.add_space(4.0);
@@ -6884,13 +6913,13 @@ fn tool_dot_label(
     ui: &mut egui::Ui,
     name: &str,
     status: &ToolStatus,
-    outdated: bool,
+    warning: Option<&str>,
     open_settings: &mut bool,
     pal: &Palette,
 ) {
     let dot_color = if !status.found {
         STATUS_RED
-    } else if outdated {
+    } else if warning.is_some() {
         STATUS_AMBER
     } else {
         STATUS_GREEN
@@ -6898,10 +6927,10 @@ fn tool_dot_label(
 
     let tip = if !status.found {
         format!("{name} belum terdeteksi — klik untuk mengatur")
-    } else if outdated {
+    } else if let Some(warn) = warning {
         format!(
-            "{name} versi {} sudah lama — klik untuk update otomatis",
-            status.version.as_deref().unwrap_or("lama")
+            "{name} ({}, {warn}) — klik untuk perbaiki/update otomatis",
+            status.version.as_deref().unwrap_or("terdeteksi")
         )
     } else {
         format!(
@@ -6919,7 +6948,7 @@ fn tool_dot_label(
                 egui::Button::new(
                     RichText::new(name)
                         .size(11.5)
-                        .color(if status.found && !outdated {
+                        .color(if status.found && warning.is_none() {
                             pal.muted
                         } else {
                             dot_color
@@ -6942,7 +6971,7 @@ fn render_tool_row(
     name: &str,
     icon_tex: &TextureHandle,
     status: &ToolStatus,
-    outdated: bool,
+    warning: Option<&str>,
     custom_path: &mut Option<PathBuf>,
     pal: &Palette,
 ) -> bool {
@@ -6963,8 +6992,8 @@ fn render_tool_row(
                     RichText::new(format!("× {name} (tidak ditemukan)"))
                         .color(STATUS_RED)
                         .strong()
-                } else if outdated {
-                    RichText::new(format!("! {name} (versi lama)"))
+                } else if let Some(warn) = warning {
+                    RichText::new(format!("! {name} ({warn})"))
                         .color(STATUS_AMBER)
                         .strong()
                 } else {

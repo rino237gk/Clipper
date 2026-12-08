@@ -258,7 +258,18 @@ pub enum DownloadEvent {
     Error(String),
 }
 
-/// Builds common `yt-dlp` flags integrating Deno (`--js-runtimes`), FFmpeg (`--ffmpeg-location`), and browser cookies.
+const FFMPEG_INPUT_NET_ARGS: &str =
+    "ffmpeg_i:-rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_delay_max 5";
+const FORMAT_SORT_PREFER_H264: &str = "res,vcodec:h264,proto:https,fps,acodec:aac";
+const FORMAT_SORT_SAFE_HTTPS_H264: &str = "proto:https,vcodec:h264,res,fps,acodec:aac";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DownloadCompatMode {
+    Normal,
+    SafeSectionCopy,
+}
+
+/// Builds common `yt-dlp` flags integrating IPv4, Deno (`--js-runtimes`), FFmpeg (`--ffmpeg-location`), and browser cookies.
 pub fn build_base_args(
     tools: &ToolsState,
     enable_ejs_remote: bool,
@@ -273,7 +284,7 @@ fn build_base_args_inner(
     cookies: BrowserCookieSource,
     no_playlist: bool,
 ) -> Vec<String> {
-    let mut args = Vec::new();
+    let mut args = vec!["--force-ipv4".to_string()];
     if no_playlist {
         args.push("--no-playlist".to_string());
     }
@@ -301,49 +312,123 @@ fn build_base_args_inner(
     args
 }
 
-/// Builds full `yt-dlp` CLI arguments for either a single `ClipPart` or full video.
+#[cfg(test)]
 pub fn build_download_args(
     req: &DownloadRequest,
     clip: Option<&ClipPart>,
     effective_output_dir: &Path,
 ) -> Vec<String> {
+    build_download_args_with_mode(req, clip, effective_output_dir, DownloadCompatMode::Normal)
+}
+
+pub(crate) fn build_download_args_with_mode(
+    req: &DownloadRequest,
+    clip: Option<&ClipPart>,
+    effective_output_dir: &Path,
+    mode: DownloadCompatMode,
+) -> Vec<String> {
     let mut args = build_base_args(&req.tools, req.enable_ejs_remote, req.browser_cookies);
     args.push("--newline".to_string());
     args.push("--progress".to_string());
 
+    let safe_copy = mode == DownloadCompatMode::SafeSectionCopy;
     match req.quality {
         QualityPreset::BestMp4 => {
             args.push("-f".to_string());
-            args.push("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_string());
+            if safe_copy {
+                args.push(
+                    "bv*[vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[vcodec!*=av01][ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*[vcodec!*=av01]+ba/b"
+                        .to_string(),
+                );
+            } else {
+                args.push("bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".to_string());
+            }
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
+            args.push("-S".to_string());
+            args.push(
+                if safe_copy {
+                    FORMAT_SORT_SAFE_HTTPS_H264
+                } else {
+                    FORMAT_SORT_PREFER_H264
+                }
+                .to_string(),
+            );
         }
         QualityPreset::P1080 => {
             args.push("-f".to_string());
-            args.push(
-                "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
-                    .to_string(),
-            );
+            if safe_copy {
+                args.push(
+                    "bv*[height<=1080][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=1080][vcodec!*=av01][ext=mp4]+ba[ext=m4a]/b[height<=1080][ext=mp4]/bv*[height<=1080][vcodec!*=av01]+ba/b"
+                        .to_string(),
+                );
+            } else {
+                args.push(
+                    "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
+                        .to_string(),
+                );
+            }
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
+            args.push("-S".to_string());
+            args.push(
+                if safe_copy {
+                    FORMAT_SORT_SAFE_HTTPS_H264
+                } else {
+                    FORMAT_SORT_PREFER_H264
+                }
+                .to_string(),
+            );
         }
         QualityPreset::P720 => {
             args.push("-f".to_string());
-            args.push(
-                "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
-                    .to_string(),
-            );
+            if safe_copy {
+                args.push(
+                    "bv*[height<=720][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=720][vcodec!*=av01][ext=mp4]+ba[ext=m4a]/b[height<=720][ext=mp4]/bv*[height<=720][vcodec!*=av01]+ba/b"
+                        .to_string(),
+                );
+            } else {
+                args.push(
+                    "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b"
+                        .to_string(),
+                );
+            }
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
+            args.push("-S".to_string());
+            args.push(
+                if safe_copy {
+                    FORMAT_SORT_SAFE_HTTPS_H264
+                } else {
+                    FORMAT_SORT_PREFER_H264
+                }
+                .to_string(),
+            );
         }
         QualityPreset::P480 => {
             args.push("-f".to_string());
-            args.push(
-                "bv*[height<=480][ext=mp4]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b"
-                    .to_string(),
-            );
+            if safe_copy {
+                args.push(
+                    "bv*[height<=480][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/bv*[height<=480][vcodec!*=av01][ext=mp4]+ba[ext=m4a]/b[height<=480][ext=mp4]/bv*[height<=480][vcodec!*=av01]+ba/b"
+                        .to_string(),
+                );
+            } else {
+                args.push(
+                    "bv*[height<=480][ext=mp4]+ba[ext=m4a]/bv*[height<=480]+ba/b[height<=480]/b"
+                        .to_string(),
+                );
+            }
             args.push("--merge-output-format".to_string());
             args.push("mp4".to_string());
+            args.push("-S".to_string());
+            args.push(
+                if safe_copy {
+                    FORMAT_SORT_SAFE_HTTPS_H264
+                } else {
+                    FORMAT_SORT_PREFER_H264
+                }
+                .to_string(),
+            );
         }
         QualityPreset::AudioMp3 => {
             args.push("-f".to_string());
@@ -366,19 +451,21 @@ pub fn build_download_args(
             format_ytdlp_timestamp(part.start_sec),
             format_ytdlp_timestamp(part.end_sec)
         ));
-        // Bake static framing directly in yt-dlp only when single-ratio + no subtitle burn-in.
-        let static_vf = if ratios.len() == 1 && req.subtitle_mode == SubtitleMode::Off {
+        // Bake static framing directly in yt-dlp only when single-ratio + no subtitle burn-in + Normal mode.
+        let static_vf = if !safe_copy && ratios.len() == 1 && req.subtitle_mode == SubtitleMode::Off
+        {
             ratios[0].ffmpeg_vf_with_webcam(req.webcam_corner)
         } else {
             None
         };
-        let force_reencode =
-            req.quality != QualityPreset::AudioMp3 && (req.precise_cut || static_vf.is_some());
+        let force_reencode = !safe_copy
+            && req.quality != QualityPreset::AudioMp3
+            && (req.precise_cut || static_vf.is_some());
         if force_reencode {
             args.push("--force-keyframes-at-cuts".to_string());
         }
         args.push("--downloader-args".to_string());
-        args.push("ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5".to_string());
+        args.push(FFMPEG_INPUT_NET_ARGS.to_string());
         if force_reencode {
             if let Some(out_args) = req.encoder.build_ytdlp_ffmpeg_o_arg(static_vf.as_deref()) {
                 args.push("--downloader-args".to_string());
@@ -1161,10 +1248,23 @@ pub async fn fetch_storyboard_sheet_rgba(url: &str) -> Result<(Vec<u8>, [usize; 
 enum PartAttemptOutcome {
     Finished(Option<PathBuf>),
     Cancelled,
+    Stalled { after_secs: u64 },
     Failed { tail: String },
     SpawnOrWaitError(String),
 }
 
+fn cleanup_stalled_part_file(dest_opt: Option<&Path>) {
+    let Some(dest) = dest_opt else {
+        return;
+    };
+    let part_path = PathBuf::from(format!("{}.part", dest.display()));
+    let _ = std::fs::remove_file(part_path);
+    if std::fs::metadata(dest).is_ok_and(|m| m.len() < 512) {
+        let _ = std::fs::remove_file(dest);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_single_part_attempt(
     ytdlp_path: &PathBuf,
     req: &DownloadRequest,
@@ -1174,10 +1274,11 @@ async fn run_single_part_attempt(
     idx: usize,
     total: usize,
     label: &str,
+    compat_mode: DownloadCompatMode,
     event_tx: &mpsc::UnboundedSender<DownloadEvent>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> PartAttemptOutcome {
-    let args = build_download_args(req, clip_opt, effective_output_dir);
+    let args = build_download_args_with_mode(req, clip_opt, effective_output_dir, compat_mode);
     let _ = event_tx.send(DownloadEvent::Log(format!(
         "> \"{}\" {}",
         ytdlp_path.display(),
@@ -1221,17 +1322,55 @@ async fn run_single_part_attempt(
     let mut last_lines: Vec<String> = Vec::new();
     let mut detected_dest: Option<PathBuf> = None;
     let mut cancelled = false;
+    let mut stalled_after_secs: Option<u64> = None;
+    let mut seen_destination = false;
+    let mut seek_hint_logged = false;
+    let mut last_activity = tokio::time::Instant::now();
 
     loop {
+        let elapsed_idle = last_activity.elapsed();
+        let stall_limit_secs: u64 = if clip_opt.is_some() && seen_destination {
+            45
+        } else {
+            90
+        };
+        let stall_limit = Duration::from_secs(stall_limit_secs);
+        let stall_sleep = tokio::time::sleep(stall_limit.saturating_sub(elapsed_idle));
+
+        let show_seek_hint = clip_opt.is_some() && seen_destination && !seek_hint_logged;
+        let seek_wait = if show_seek_hint {
+            Duration::from_secs(12).saturating_sub(elapsed_idle)
+        } else {
+            Duration::from_secs(86_400)
+        };
+        let seek_sleep = tokio::time::sleep(seek_wait);
+
         tokio::select! {
             _ = &mut *cancel_rx => {
                 cancelled = true;
                 kill_process_tree(&mut child).await;
                 break;
             }
+            _ = stall_sleep => {
+                stalled_after_secs = Some(stall_limit_secs);
+                kill_process_tree(&mut child).await;
+                cleanup_stalled_part_file(detected_dest.as_deref());
+                break;
+            }
+            _ = seek_sleep, if show_seek_hint => {
+                seek_hint_logged = true;
+                let _ = event_tx.send(DownloadEvent::Log(
+                    "FFmpeg sedang membuka stream & mencari posisi timestamp...".to_string(),
+                ));
+            }
             maybe_line = line_rx.recv() => {
                 match maybe_line {
                     Some(line) => {
+                        last_activity = tokio::time::Instant::now();
+                        if line.trim().starts_with("[download] Destination:") {
+                            seen_destination = true;
+                            seek_hint_logged = false;
+                        }
                         if let Some(dest) = extract_destination_path(&line) {
                             detected_dest = Some(dest);
                         }
@@ -1262,6 +1401,9 @@ async fn run_single_part_attempt(
 
     if cancelled {
         return PartAttemptOutcome::Cancelled;
+    }
+    if let Some(after_secs) = stalled_after_secs {
+        return PartAttemptOutcome::Stalled { after_secs };
     }
 
     let status = match child.wait().await {
@@ -1372,8 +1514,7 @@ async fn fetch_youtube_subtitle_cancellable(
     };
     cleanup_temp_sub_fetches(work_dir);
 
-    let mut args = vec!["--force-ipv4".to_string()];
-    args.extend(build_base_args(tools, enable_ejs_remote, cookies));
+    let mut args = build_base_args(tools, enable_ejs_remote, cookies);
     let out_tmpl = work_dir.join("_clipper_sub_fetch.%(ext)s");
     args.extend([
         "--skip-download".to_string(),
@@ -1739,6 +1880,7 @@ pub async fn run_download_job(
 
         let mut part_req = req.clone();
         part_req.encoder = effective_enc;
+        let mut used_safe_copy_fallback = false;
 
         let mut outcome = run_single_part_attempt(
             &ytdlp_path,
@@ -1749,6 +1891,7 @@ pub async fn run_download_job(
             base_step_idx,
             total_steps,
             label,
+            DownloadCompatMode::Normal,
             &event_tx,
             &mut cancel_rx,
         )
@@ -1787,11 +1930,71 @@ pub async fn run_download_job(
                     base_step_idx,
                     total_steps,
                     label,
+                    DownloadCompatMode::Normal,
                     &event_tx,
                     &mut cancel_rx,
                 )
                 .await;
             }
+        }
+
+        // Recover automatically when ffmpeg/yt-dlp hangs or emits a tiny (<512B) corrupt clip
+        let tiny_corrupt_path = match &outcome {
+            PartAttemptOutcome::Finished(dest_opt) if clip_opt.is_some() && !is_audio => {
+                let candidate = dest_opt.clone().or_else(|| {
+                    let fb = expected_output_video_path(
+                        &req,
+                        clip_opt.as_ref(),
+                        &effective_output_dir,
+                    );
+                    fb.is_file().then_some(fb)
+                });
+                candidate.filter(|p| {
+                    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() < 512)
+                })
+            }
+            _ => None,
+        };
+
+        let should_retry_safe_copy = clip_opt.is_some()
+            && !is_audio
+            && (matches!(outcome, PartAttemptOutcome::Stalled { .. })
+                || tiny_corrupt_path.is_some());
+
+        if should_retry_safe_copy {
+            if let Some(bad_path) = tiny_corrupt_path {
+                let _ = std::fs::remove_file(&bad_path);
+                let _ = event_tx.send(DownloadEvent::Log(format!(
+                    "File hasil potongan \"{label}\" kosong/rusak (<512 B, kemungkinan bug FFmpeg 8.1 atau stream macet). Mencoba ulang dengan mode kompatibel (H.264 HTTPS tanpa re-encode jaringan)..."
+                )));
+            } else if let PartAttemptOutcome::Stalled { after_secs } = &outcome {
+                let _ = event_tx.send(DownloadEvent::Log(format!(
+                    "Proses unduhan \"{label}\" tidak merespons selama {after_secs} dtk (kemungkinan stream AV1/m3u8 atau encoder GPU macet). Mencoba ulang dengan mode kompatibel (H.264 HTTPS tanpa re-encode jaringan)..."
+                )));
+            }
+
+            used_safe_copy_fallback = true;
+            let _ = event_tx.send(DownloadEvent::StartedPart {
+                index: base_step_idx,
+                total: total_steps,
+                label: label.clone(),
+                encoder: GpuEncoder::Cpu,
+            });
+            part_req.encoder = GpuEncoder::Cpu;
+            outcome = run_single_part_attempt(
+                &ytdlp_path,
+                &part_req,
+                clip_opt.as_ref(),
+                &effective_output_dir,
+                *expected_dur,
+                base_step_idx,
+                total_steps,
+                label,
+                DownloadCompatMode::SafeSectionCopy,
+                &event_tx,
+                &mut cancel_rx,
+            )
+            .await;
         }
 
         let detected_dest = match outcome {
@@ -1806,6 +2009,15 @@ pub async fn run_download_job(
                     "Unduhan dibatalkan oleh pengguna.".to_string(),
                 ));
                 let _ = event_tx.send(DownloadEvent::Cancelled);
+                return;
+            }
+            PartAttemptOutcome::Stalled { after_secs } => {
+                cleanup_temp_sub_fetches(&effective_output_dir);
+                let _ = event_tx.send(DownloadEvent::Error(friendly_stall_error(
+                    label,
+                    &req.tools,
+                    after_secs,
+                )));
                 return;
             }
             PartAttemptOutcome::Failed { tail } => {
@@ -1841,7 +2053,8 @@ pub async fn run_download_job(
 
         let single_needs_postprocess = req.subtitle_mode != SubtitleMode::Off
             || ratios[0].uses_dynamic_filter(req.webcam_corner)
-            || (clip_opt.is_none() && ratios[0].is_vertical());
+            || (clip_opt.is_none() && ratios[0].is_vertical())
+            || (used_safe_copy_fallback && ratios[0].is_vertical());
 
         if !multi_ratio && !single_needs_postprocess {
             let _ = event_tx.send(DownloadEvent::PartFinished {
@@ -2215,6 +2428,18 @@ fn extract_destination_path(line: &str) -> Option<PathBuf> {
     None
 }
 
+/// Explains a hung/stalled download/encode cleanly, highlighting FFmpeg 8.1 regressions when detected.
+pub fn friendly_stall_error(label: &str, tools: &ToolsState, after_secs: u64) -> String {
+    if tools.ffmpeg_known_bug {
+        return format!(
+            "Unduhan \"{label}\" macet (tidak merespons {after_secs} dtk) bahkan setelah mode kompatibel.\n\nFFmpeg 8.1 terdeteksi di PC ini — versi tersebut diketahui memiliki bug hang saat memotong stream YouTube (--download-sections).\nSolusi: Buka Pengaturan Alat (ikon Alat di kiri bawah) lalu klik \"Pasang FFmpeg 8.0.1 Stabil\" (1 klik), kemudian coba lagi."
+        );
+    }
+    format!(
+        "Unduhan \"{label}\" macet tanpa progres selama {after_secs} dtk (kemungkinan stream YouTube/m3u8 terputus atau encoder GPU menunggu frame terlalu lama).\n\nSaran:\n1. Pastikan koneksi internet stabil dan yt-dlp/FFmpeg terbaru (buka Alat -> Update yt-dlp / Pasang FFmpeg 8.0.1 Stabil).\n2. Untuk video Live/VOD panjang, coba ubah Presisi Potongan ke \"Cepat\" atau ubah Encoder ke CPU (libx264)."
+    )
+}
+
 /// Converts raw `yt-dlp` stderr text into a clearer Indonesian explanation with technical details.
 pub fn friendly_ytdlp_error(raw: &str) -> String {
     let lower = raw.to_lowercase();
@@ -2286,6 +2511,7 @@ mod tests {
                 },
                 version: None,
             },
+            ffmpeg_known_bug: false,
             deno: ToolStatus {
                 found: with_deno,
                 path: if with_deno {
@@ -2305,6 +2531,7 @@ mod tests {
     fn test_build_base_args_with_deno_and_ffmpeg() {
         let tools = mock_tools(true, true);
         let args = build_base_args(&tools, true, BrowserCookieSource::None);
+        assert!(args.contains(&"--force-ipv4".to_string()));
         assert!(args.contains(&"--no-playlist".to_string()));
         assert!(!args.contains(&"--cookies-from-browser".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "--js-runtimes" && w[1] == r"deno:C:\deno\deno.exe"));
@@ -2364,14 +2591,17 @@ mod tests {
 
         let args = build_download_args(&req, Some(&clip), &req.output_dir);
         assert!(!args.contains(&"--no-warnings".to_string()));
+        assert!(args.contains(&"--force-ipv4".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-S" && w[1] == FORMAT_SORT_PREFER_H264));
         assert!(args
             .windows(2)
             .any(|w| w[0] == "--download-sections" && w[1] == "*00:01:30-00:02:30.5"));
         assert!(args.contains(&"--force-keyframes-at-cuts".to_string()));
-        assert!(args.windows(2).any(|w| {
-            w[0] == "--downloader-args"
-                && w[1] == "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-        }));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--downloader-args" && w[1] == FFMPEG_INPUT_NET_ARGS));
         assert!(!args.iter().any(|a| a.starts_with("ffmpeg_o:")));
         assert!(args
             .windows(2)
@@ -2393,15 +2623,62 @@ mod tests {
         req.encoder = GpuEncoder::Nvenc;
 
         let args = build_download_args(&req, Some(&clip), &req.output_dir);
-        assert!(args.windows(2).any(|w| {
-            w[0] == "--downloader-args"
-                && w[1] == "ffmpeg_i:-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-        }));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--downloader-args" && w[1] == FFMPEG_INPUT_NET_ARGS));
         assert!(args.windows(2).any(|w| {
             w[0] == "--downloader-args"
                 && w[1].starts_with("ffmpeg_o:")
                 && w[1].contains("h264_nvenc")
         }));
+    }
+
+    #[test]
+    fn test_build_download_args_safe_section_copy_fallback() {
+        let clip = ClipPart {
+            label: "Fallback".to_string(),
+            start_sec: 711.0,
+            end_sec: 715.0,
+        };
+        let mut req = base_req(mock_tools(true, true));
+        req.mode = DownloadMode::Clips(vec![clip.clone()]);
+        req.quality = QualityPreset::BestMp4;
+        req.precise_cut = true;
+        req.aspect_ratios = vec![AspectRatioMode::VerticalCrop];
+        req.encoder = GpuEncoder::Nvenc;
+
+        let args = build_download_args_with_mode(
+            &req,
+            Some(&clip),
+            &req.output_dir,
+            DownloadCompatMode::SafeSectionCopy,
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-f" && w[1].contains("vcodec^=avc1") && w[1].contains("vcodec!*=av01")));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-S" && w[1] == FORMAT_SORT_SAFE_HTTPS_H264));
+        assert!(args.contains(&"--download-sections".to_string()));
+        assert!(!args.contains(&"--force-keyframes-at-cuts".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("ffmpeg_o:")));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--downloader-args" && w[1] == FFMPEG_INPUT_NET_ARGS));
+    }
+
+    #[test]
+    fn test_friendly_stall_error_mentions_ffmpeg_8_1() {
+        let mut tools = mock_tools(true, true);
+        tools.ffmpeg_known_bug = true;
+        let msg_buggy = friendly_stall_error("Part 1", &tools, 45);
+        assert!(msg_buggy.contains("8.1"));
+        assert!(msg_buggy.contains("Pasang FFmpeg 8.0.1 Stabil"));
+
+        tools.ffmpeg_known_bug = false;
+        let msg_normal = friendly_stall_error("Part 1", &tools, 45);
+        assert!(msg_normal.contains("45 dtk"));
+        assert!(msg_normal.contains("CPU (libx264)"));
     }
 
     #[test]
