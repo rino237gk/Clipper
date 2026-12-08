@@ -1277,9 +1277,30 @@ mod tests {
     fn test_tools_detect_runs_cleanly() {
         let cfg = AppConfig::default();
         let state = ToolsState::detect(&cfg);
-        // Should detect yt-dlp and ffmpeg if present on PATH without panicking.
-        assert!(state.ytdlp.found, "yt-dlp should be detected on this machine");
-        assert!(state.ffmpeg.found, "ffmpeg should be detected on this machine");
+        // Must work cleanly on machines with or without external tools installed (e.g. CI runners).
+        for status in [
+            &state.ytdlp,
+            &state.ffmpeg,
+            &state.deno,
+            &state.whisper,
+            &state.whisper_model,
+        ] {
+            if status.found {
+                let path = status
+                    .path
+                    .as_ref()
+                    .expect("detected tool should have a path");
+                assert!(path.is_file(), "detected tool path should exist: {:?}", path);
+                assert!(status.version.is_some(), "detected tool should report a version/label");
+            } else {
+                assert!(status.path.is_none());
+                assert!(status.version.is_none());
+            }
+        }
+        assert_eq!(
+            state.whisper_ready(),
+            state.whisper.found && state.whisper_model.found
+        );
     }
 
     #[test]
