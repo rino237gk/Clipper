@@ -253,25 +253,25 @@ impl AspectRatioMode {
         match self {
             AspectRatioMode::Original | AspectRatioMode::PodcastAutoSpeaker => None,
             AspectRatioMode::VerticalCrop => {
-                Some("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920".to_string())
+                Some("scale=1080:1920:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1920".to_string())
             }
             AspectRatioMode::VerticalBlur => Some(
-                "split[bg][fg];[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bgb];[fg]scale=1080:-2[fg2];[bgb][fg2]overlay=(W-w)/2:(H-h)/2".to_string(),
+                "split[bg][fg];[bg]scale=270:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:480,boxblur=6:2,scale=1080:1920:flags=fast_bilinear[bgb];[fg]scale=1080:-2:flags=bilinear[fg2];[bgb][fg2]overlay=(W-w)/2:(H-h)/2:shortest=1".to_string(),
             ),
             AspectRatioMode::PodcastSplit => Some(
-                "split[l][r];[l]crop=iw/2:ih:0:0,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[top];[r]crop=iw/2:ih:iw/2:0,scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[bot];[top][bot]vstack".to_string(),
+                "split[l][r];[l]crop=iw/2:ih:0:0,scale=1080:960:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:960[top];[r]crop=iw/2:ih:iw/2:0,scale=1080:960:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:960[bot];[top][bot]vstack".to_string(),
             ),
             AspectRatioMode::GamingWebcam => match corner {
                 WebcamCorner::AutoFace => None,
-                WebcamCorner::TopLeft => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:0:0,scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];[top][bot]vstack".to_string()),
-                WebcamCorner::TopRight => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:iw*0.72:0,scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];[top][bot]vstack".to_string()),
-                WebcamCorner::BottomLeft => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:0:ih*0.68,scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];[top][bot]vstack".to_string()),
-                WebcamCorner::BottomRight => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:iw*0.72:ih*0.68,scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];[top][bot]vstack".to_string()),
+                WebcamCorner::TopLeft => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:0:0,scale=1080:640:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1280[bot];[top][bot]vstack".to_string()),
+                WebcamCorner::TopRight => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:iw*0.72:0,scale=1080:640:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1280[bot];[top][bot]vstack".to_string()),
+                WebcamCorner::BottomLeft => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:0:ih*0.68,scale=1080:640:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1280[bot];[top][bot]vstack".to_string()),
+                WebcamCorner::BottomRight => Some("split[cam][game];[cam]crop=iw*0.28:ih*0.32:iw*0.72:ih*0.68,scale=1080:640:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1280[bot];[top][bot]vstack".to_string()),
                 WebcamCorner::Custom { x_pct, y_pct } => {
                     let xf = (f64::from(x_pct.min(100)) / 100.0).clamp(0.0, 1.0);
                     let yf = (f64::from(y_pct.min(100)) / 100.0).clamp(0.0, 1.0);
                     Some(format!(
-                        "split[cam][game];[cam]crop=iw*0.28:ih*0.32:(iw-iw*0.28)*{xf:.3}:(ih-ih*0.32)*{yf:.3},scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];[top][bot]vstack"
+                        "split[cam][game];[cam]crop=iw*0.28:ih*0.32:(iw-iw*0.28)*{xf:.3}:(ih-ih*0.32)*{yf:.3},scale=1080:640:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1280[bot];[top][bot]vstack"
                     ))
                 }
             },

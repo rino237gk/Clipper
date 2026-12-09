@@ -6,7 +6,7 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 pub const GAMING_CAM_CMD_FILENAME: &str = "_clipper_gaming_cam.cmd";
-pub const GAMING_AUTO_WEBCAM_VF: &str = "split[cam][game];[cam]sendcmd=f=_clipper_gaming_cam.cmd,crop@cam=w=iw*0.28:h=ih*0.32:x=0:y=ih*0.68,scale=1080:640:force_original_aspect_ratio=increase,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase,crop=1080:1280[bot];[top][bot]vstack";
+pub const GAMING_AUTO_WEBCAM_VF: &str = "split[cam][game];[cam]sendcmd=f=_clipper_gaming_cam.cmd,crop@cam=w=iw*0.28:h=ih*0.32:x=0:y=ih*0.68,scale=1080:640:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:640[top];[game]scale=1080:1280:force_original_aspect_ratio=increase:flags=bilinear,crop=1080:1280[bot];[top][bot]vstack";
 
 const SAMPLE_W: usize = 160;
 const SAMPLE_H: usize = 90;
@@ -664,13 +664,23 @@ pub fn format_gaming_sendcmd_script(keys: &[GamingCamKey]) -> String {
 pub async fn analyze_gaming_webcam(
     ffmpeg_path: &Path,
     video_path: &Path,
+    clip_range: Option<(f64, f64)>,
 ) -> Result<Vec<GamingCamKey>, String> {
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if let Some((start, dur)) = clip_range {
+        cmd.args([
+            "-ss",
+            &format!("{:.3}", start.max(0.0)),
+            "-t",
+            &format!("{:.3}", dur.max(0.1)),
+        ]);
+    }
+    cmd.arg("-i")
         .arg(video_path)
         .args([
             "-vf",
-            "fps=2,scale=160:90:flags=bilinear",
+            "fps=2,scale=160:90:flags=fast_bilinear",
             "-f",
             "rawvideo",
             "-pix_fmt",

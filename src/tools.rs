@@ -90,9 +90,9 @@ impl GpuEncoder {
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p4",
+                "p2",
                 "-cq",
-                "20",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
             ],
@@ -100,13 +100,13 @@ impl GpuEncoder {
                 "-c:v",
                 "h264_amf",
                 "-quality",
-                "balanced",
+                "speed",
                 "-rc",
                 "cqp",
                 "-qp_i",
-                "20",
+                "21",
                 "-qp_p",
-                "20",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
             ],
@@ -114,9 +114,9 @@ impl GpuEncoder {
                 "-c:v",
                 "h264_qsv",
                 "-preset",
-                "medium",
+                "veryfast",
                 "-global_quality",
-                "20",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
             ],
@@ -124,9 +124,11 @@ impl GpuEncoder {
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "superfast",
                 "-crf",
-                "20",
+                "21",
+                "-threads",
+                "0",
                 "-pix_fmt",
                 "yuv420p",
             ],
@@ -139,9 +141,9 @@ impl GpuEncoder {
                 "-c:v",
                 "h264_nvenc",
                 "-preset",
-                "p4",
+                "p2",
                 "-cq",
-                "20",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -153,13 +155,13 @@ impl GpuEncoder {
                 "-c:v",
                 "h264_amf",
                 "-quality",
-                "balanced",
+                "speed",
                 "-rc",
                 "cqp",
                 "-qp_i",
-                "20",
+                "21",
                 "-qp_p",
-                "20",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -171,9 +173,9 @@ impl GpuEncoder {
                 "-c:v",
                 "h264_qsv",
                 "-preset",
-                "medium",
+                "veryfast",
                 "-global_quality",
-                "20",
+                "21",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -185,9 +187,11 @@ impl GpuEncoder {
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "superfast",
                 "-crf",
-                "20",
+                "21",
+                "-threads",
+                "0",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:a",
@@ -685,6 +689,26 @@ pub fn ipv4_http_client() -> Result<&'static reqwest::Client, String> {
             .pool_max_idle_per_host(4)
             .build()
             .map_err(|e| format!("Gagal membuat koneksi HTTP IPv4: {e}"))
+    });
+    res.as_ref().map_err(|e| e.clone())
+}
+
+/// High-concurrency IPv4 HTTP/1.1 client for Prism-style segmented multi-connection video downloads.
+/// Forces HTTP/1.1 so each worker uses its own dedicated TCP socket rather than multiplexing over one HTTP/2 socket.
+pub fn fast_download_http_client() -> Result<&'static reqwest::Client, String> {
+    static FAST_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let res = FAST_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .local_address(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(45))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .build()
+            .map_err(|e| format!("Gagal membuat koneksi HTTP cepat: {e}"))
     });
     res.as_ref().map_err(|e| e.clone())
 }
@@ -1473,6 +1497,19 @@ mod tests {
             .ffmpeg_output_args()
             .is_some_and(|s| s.starts_with("ffmpeg_o:") && s.contains("h264_qsv")));
         assert_eq!(GpuEncoder::Cpu.ffmpeg_output_args(), None);
+
+        assert!(GpuEncoder::Nvenc
+            .ffmpeg_video_only_args()
+            .contains(&"p2"));
+        assert!(GpuEncoder::Amf
+            .ffmpeg_video_only_args()
+            .contains(&"speed"));
+        assert!(GpuEncoder::Qsv
+            .ffmpeg_video_only_args()
+            .contains(&"veryfast"));
+        assert!(GpuEncoder::Cpu
+            .ffmpeg_video_only_args()
+            .contains(&"superfast"));
 
         for enc in [
             GpuEncoder::Nvenc,

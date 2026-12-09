@@ -2,6 +2,7 @@
 
 mod captions;
 mod config;
+mod fast_dl;
 mod gaming;
 mod local_video;
 mod podcast;
@@ -16,9 +17,12 @@ use std::sync::Arc;
 use ui::app::ClipperApp;
 
 fn main() -> eframe::Result<()> {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(4)
+        .worker_threads(cores.clamp(4, 8))
+        .max_blocking_threads((cores * 2).clamp(8, 24))
         .enable_all()
         .build()
         .expect("Gagal membuat runtime Tokio");

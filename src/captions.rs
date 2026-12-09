@@ -615,6 +615,13 @@ fn format_ass_timestamp(secs: f64) -> String {
     format!("{hours}:{mins:02}:{s:02}.{cs:02}")
 }
 
+/// Computes optimal CPU thread count for Whisper.cpp transcription.
+pub fn whisper_optimal_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 12))
+        .unwrap_or(4)
+}
+
 /// Extracts 16 kHz mono WAV audio via FFmpeg and transcribes `clip_path` locally using
 /// `whisper-cli.exe` to obtain word-level timestamps for CapCut-style captions.
 #[allow(clippy::too_many_arguments)]
@@ -623,6 +630,7 @@ pub async fn transcribe_clip_with_whisper(
     whisper_bin: &Path,
     whisper_model: &Path,
     clip_path: &Path,
+    clip_range: Option<(f64, f64)>,
     work_dir: &Path,
     lang: SubtitleLang,
     expected_dur: Option<f64>,
@@ -635,11 +643,19 @@ pub async fn transcribe_clip_with_whisper(
     cleanup_whisper_temp_files(work_dir);
 
     let wav_path = work_dir.join(WHISPER_WAV_FILENAME);
-    let wav_args = vec![
+    let mut wav_args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+    ];
+    if let Some((start, dur)) = clip_range {
+        wav_args.push("-ss".to_string());
+        wav_args.push(format!("{:.3}", start.max(0.0)));
+        wav_args.push("-t".to_string());
+        wav_args.push(format!("{:.3}", dur.max(0.1)));
+    }
+    wav_args.extend([
         "-i".to_string(),
         clip_path.display().to_string(),
         "-vn".to_string(),
@@ -652,7 +668,7 @@ pub async fn transcribe_clip_with_whisper(
         "-c:a".to_string(),
         "pcm_s16le".to_string(),
         wav_path.display().to_string(),
-    ];
+    ]);
 
     run_ffmpeg_cmd_with_progress(
         ffmpeg_path,
@@ -672,6 +688,7 @@ pub async fn transcribe_clip_with_whisper(
         lang.label()
     )));
 
+    let threads = whisper_optimal_threads().to_string();
     let args = vec![
         "-m".to_string(),
         whisper_model.display().to_string(),
@@ -679,10 +696,12 @@ pub async fn transcribe_clip_with_whisper(
         WHISPER_WAV_FILENAME.to_string(),
         "-l".to_string(),
         lang.whisper_code().to_string(),
+        "-t".to_string(),
+        threads,
         "-bs".to_string(),
-        "5".to_string(),
+        "2".to_string(),
         "-bo".to_string(),
-        "5".to_string(),
+        "2".to_string(),
         "--prompt".to_string(),
         lang.whisper_prompt().to_string(),
         "-ojf".to_string(),
@@ -932,5 +951,11 @@ selamat datang &amp; semangat
         assert!((words[2].start - 1.70).abs() < 0.01);
         assert!((words[2].end - 2.50).abs() < 0.01);
         assert_eq!(words[3].text, "misteri!");
+    }
+
+    #[test]
+    fn test_whisper_optimal_threads() {
+        let t = whisper_optimal_threads();
+        assert!((2..=12).contains(&t));
     }
 }

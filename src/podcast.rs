@@ -6,7 +6,7 @@ use tokio::process::Command;
 
 pub const CAM_CMD_FILENAME: &str = "_clipper_cam.cmd";
 pub const PODCAST_AUTO_SPEAKER_VF: &str =
-    "sendcmd=f=_clipper_cam.cmd,crop=w=min(iw\\,ih*9/16):h=min(ih\\,iw*16/9):x=(iw-ow)*0.5,scale=1080:1920:flags=lanczos";
+    "sendcmd=f=_clipper_cam.cmd,crop=w=min(iw\\,ih*9/16):h=min(ih\\,iw*16/9):x=(iw-ow)*0.5,scale=1080:1920:flags=bilinear";
 
 const SAMPLE_W: usize = 160;
 const SAMPLE_H: usize = 90;
@@ -193,11 +193,29 @@ pub fn classify_rgba_region_layout(
 pub async fn analyze_podcast_speakers(
     ffmpeg_path: &Path,
     video_path: &Path,
+    clip_range: Option<(f64, f64)>,
 ) -> Result<Vec<CameraCut>, String> {
     let mut cmd = Command::new(ffmpeg_path);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-i"])
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if let Some((start, dur)) = clip_range {
+        cmd.args([
+            "-ss",
+            &format!("{:.3}", start.max(0.0)),
+            "-t",
+            &format!("{:.3}", dur.max(0.1)),
+        ]);
+    }
+    cmd.arg("-i")
         .arg(video_path)
-        .args(["-vf", "fps=5,scale=160:90", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .args([
+            "-vf",
+            "fps=5,scale=160:90:flags=fast_bilinear",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]

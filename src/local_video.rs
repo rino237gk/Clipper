@@ -25,8 +25,9 @@ use image::imageops::FilterType;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 pub enum FfmpegRunError {
     Cancelled,
@@ -262,7 +263,7 @@ async fn extract_local_thumbnail_rgba(
     .flatten()
 }
 
-/// Runs an FFmpeg command while streaming progress (`eta_secs`, `percent`, `speed`) and supporting cancellation.
+/// Runs an FFmpeg command while streaming progress (`eta_secs`, `percent`, `speed`) and supporting cancellation via `oneshot`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ffmpeg_cmd_with_progress(
     ffmpeg_path: &Path,
@@ -275,6 +276,47 @@ pub async fn run_ffmpeg_cmd_with_progress(
     event_tx: &mpsc::UnboundedSender<DownloadEvent>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<(), FfmpegRunError> {
+    let (cancel_tx, cancel_watch) = watch::channel(false);
+    let fut = run_ffmpeg_cmd_with_cancel_watch(
+        ffmpeg_path,
+        args,
+        work_dir,
+        expected_dur,
+        idx,
+        total,
+        label,
+        event_tx,
+        cancel_watch,
+    );
+    tokio::pin!(fut);
+
+    tokio::select! {
+        _ = &mut *cancel_rx => {
+            let _ = cancel_tx.send(true);
+            let _ = fut.await;
+            Err(FfmpegRunError::Cancelled)
+        }
+        res = &mut fut => res,
+    }
+}
+
+/// Runs an FFmpeg command while streaming progress and listening to a shared `watch` cancellation signal.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_ffmpeg_cmd_with_cancel_watch(
+    ffmpeg_path: &Path,
+    args: &[String],
+    work_dir: Option<&Path>,
+    expected_dur: Option<f64>,
+    idx: usize,
+    total: usize,
+    label: &str,
+    event_tx: &mpsc::UnboundedSender<DownloadEvent>,
+    mut cancel_watch: watch::Receiver<bool>,
+) -> Result<(), FfmpegRunError> {
+    if *cancel_watch.borrow() {
+        return Err(FfmpegRunError::Cancelled);
+    }
+
     let _ = event_tx.send(DownloadEvent::Log(format!(
         "> \"{}\" {}",
         ffmpeg_path.display(),
@@ -318,10 +360,12 @@ pub async fn run_ffmpeg_cmd_with_progress(
 
     loop {
         tokio::select! {
-            _ = &mut *cancel_rx => {
-                cancelled = true;
-                kill_process_tree(&mut child).await;
-                break;
+            changed = cancel_watch.changed() => {
+                if changed.is_ok() && *cancel_watch.borrow() {
+                    cancelled = true;
+                    kill_process_tree(&mut child).await;
+                    break;
+                }
             }
             maybe_line = line_rx.recv() => {
                 match maybe_line {
@@ -380,10 +424,17 @@ pub async fn run_ffmpeg_cmd_with_progress(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum SubtitleBurnSpec<'a> {
-    Srt(&'a str),
-    Ass(&'a str),
+#[derive(Debug, Clone)]
+pub enum SubtitleBurnSpec {
+    Srt(String),
+    Ass(String),
+}
+
+/// Returns `true` when source audio is inside an MP4/M4A/M4V container and can be stream-copied cleanly.
+pub(crate) fn can_copy_audio_to_mp4(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "m4a"))
 }
 
 /// Computes the final output file path for a given stem and aspect ratio.
@@ -401,36 +452,189 @@ pub fn ratio_output_path(
     }
 }
 
+/// Specification for a single ratio render task in sequential or parallel multi-ratio execution.
+pub(crate) struct RatioRenderJob {
+    pub step_idx: usize,
+    pub step_label: String,
+    pub input_path: PathBuf,
+    pub output_path: PathBuf,
+    pub clip_range: Option<(f64, f64)>,
+    pub precise_cut: bool,
+    pub vf_base: Option<String>,
+    pub sub_spec: Option<SubtitleBurnSpec>,
+    pub temp_cleanup: Vec<PathBuf>,
+}
+
+/// Executes a batch of ratio renders: runs up to 2 concurrently when using NVIDIA NVENC,
+/// or sequentially for AMF/QSV/CPU to keep low-end hardware responsive.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_ratio_renders_batch(
+    ffmpeg_path: &Path,
+    work_dir: &Path,
+    expected_dur: Option<f64>,
+    total_steps: usize,
+    jobs: Vec<RatioRenderJob>,
+    active_encoder: &mut GpuEncoder,
+    event_tx: &mpsc::UnboundedSender<DownloadEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Result<(), FfmpegRunError> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let max_concurrent = if jobs.len() > 1 && *active_encoder == GpuEncoder::Nvenc {
+        2_usize
+    } else {
+        1_usize
+    };
+
+    if max_concurrent > 1 {
+        let _ = event_tx.send(DownloadEvent::Log(
+            "GPU NVENC: merender hingga 2 rasio secara paralel...".to_string(),
+        ));
+    }
+
+    let (cancel_tx, cancel_watch) = watch::channel(false);
+    let sem = Arc::new(Semaphore::new(max_concurrent));
+    let initial_enc = *active_encoder;
+
+    let batch_fut = async {
+        let mut handles = Vec::with_capacity(jobs.len());
+        for job in jobs {
+            let permit = Arc::clone(&sem);
+            let ff_c = ffmpeg_path.to_path_buf();
+            let dir_c = work_dir.to_path_buf();
+            let ev_c = event_tx.clone();
+            let cw_c = cancel_watch.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _guard = permit
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| FfmpegRunError::Cancelled)?;
+                if *cw_c.borrow() {
+                    for p in &job.temp_cleanup {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(FfmpegRunError::Cancelled);
+                }
+
+                let _ = ev_c.send(DownloadEvent::StartedPart {
+                    index: job.step_idx,
+                    total: total_steps,
+                    label: job.step_label.clone(),
+                    encoder: initial_enc,
+                });
+
+                let mut task_enc = initial_enc;
+                let res = run_ffmpeg_render_ratio_watch(
+                    &ff_c,
+                    &job.input_path,
+                    &job.output_path,
+                    &dir_c,
+                    job.clip_range,
+                    job.precise_cut,
+                    job.vf_base.as_deref(),
+                    job.sub_spec.as_ref(),
+                    expected_dur,
+                    job.step_idx,
+                    total_steps,
+                    &job.step_label,
+                    &mut task_enc,
+                    &ev_c,
+                    cw_c,
+                )
+                .await;
+
+                for p in &job.temp_cleanup {
+                    let _ = std::fs::remove_file(p);
+                }
+
+                match res {
+                    Ok(rendered_path) => {
+                        let _ = ev_c.send(DownloadEvent::PartFinished {
+                            index: job.step_idx,
+                            output_path: Some(rendered_path),
+                        });
+                        Ok(task_enc)
+                    }
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+
+        let mut final_enc = initial_enc;
+        for h in handles {
+            match h.await {
+                Ok(Ok(enc)) => {
+                    if !enc.is_gpu() {
+                        final_enc = enc;
+                    }
+                }
+                Ok(Err(e)) => {
+                    let _ = cancel_tx.send(true);
+                    return Err(e);
+                }
+                Err(e) => {
+                    let _ = cancel_tx.send(true);
+                    return Err(FfmpegRunError::Failed(format!("Task render paralel gagal: {e}")));
+                }
+            }
+        }
+        Ok(final_enc)
+    };
+
+    tokio::pin!(batch_fut);
+    let outcome = tokio::select! {
+        _ = &mut *cancel_rx => {
+            let _ = cancel_tx.send(true);
+            let _ = batch_fut.await;
+            Err(FfmpegRunError::Cancelled)
+        }
+        res = &mut batch_fut => res,
+    };
+
+    match outcome {
+        Ok(enc) => {
+            *active_encoder = enc;
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Applies framing, dynamic camera filters, and/or burned-in SRT/ASS subtitles to `input_path`,
 /// writing atomically to `output_path` (which may equal `input_path`) using GPU with automatic CPU fallback.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_ffmpeg_render_ratio(
+pub(crate) async fn run_ffmpeg_render_ratio_watch(
     ffmpeg_path: &Path,
     input_path: &Path,
     output_path: &Path,
     work_dir: &Path,
+    clip_range: Option<(f64, f64)>,
+    precise_cut: bool,
     vf_base: Option<&str>,
-    sub_spec: Option<SubtitleBurnSpec<'_>>,
+    sub_spec: Option<&SubtitleBurnSpec>,
     expected_dur: Option<f64>,
     idx: usize,
     total: usize,
     label: &str,
     active_encoder: &mut GpuEncoder,
     event_tx: &mpsc::UnboundedSender<DownloadEvent>,
-    cancel_rx: &mut oneshot::Receiver<()>,
+    cancel_watch: watch::Receiver<bool>,
 ) -> Result<PathBuf, FfmpegRunError> {
     let filter = compose_video_filter(vf_base, sub_spec);
-    let Some(vf_str) = filter else {
+    if filter.is_none() && clip_range.is_none() {
         if input_path != output_path {
             std::fs::copy(input_path, output_path).map_err(|e| {
                 FfmpegRunError::Failed(format!("Gagal menyalin file hasil rasio: {e}"))
             })?;
         }
         return Ok(output_path.to_path_buf());
-    };
+    }
 
     let tmp_name = format!(
-        "{}._clipper_tmp.mp4",
+        "{}._clipper_tmp_{idx}.mp4",
         output_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -438,25 +642,70 @@ pub async fn run_ffmpeg_render_ratio(
     );
     let tmp_path = work_dir.join(tmp_name);
 
-    let build_args = |enc: GpuEncoder| -> Vec<String> {
+    let build_args = |enc: GpuEncoder, use_hwaccel: bool| -> Vec<String> {
         let mut args = vec![
             "-y".to_string(),
             "-hide_banner".to_string(),
             "-loglevel".to_string(),
             "info".to_string(),
-            "-i".to_string(),
-            input_path.display().to_string(),
-            "-vf".to_string(),
-            vf_str.clone(),
         ];
-        args.extend(enc.ffmpeg_video_args().iter().map(|s| (*s).to_string()));
+        let needs_encode = filter.is_some() || precise_cut;
+        if use_hwaccel && needs_encode {
+            args.push("-hwaccel".to_string());
+            args.push("d3d11va".to_string());
+        }
+        if let Some((start, dur)) = clip_range {
+            args.push("-ss".to_string());
+            args.push(format_ytdlp_timestamp(start.max(0.0)));
+            args.push("-t".to_string());
+            args.push(format_ytdlp_timestamp(dur.max(0.1)));
+        }
+        args.push("-i".to_string());
+        args.push(input_path.display().to_string());
+
+        if let Some(ref vf_str) = filter {
+            args.push("-vf".to_string());
+            args.push(vf_str.clone());
+            args.extend(enc.ffmpeg_video_only_args().iter().map(|s| (*s).to_string()));
+            if can_copy_audio_to_mp4(input_path) {
+                args.extend(["-c:a".to_string(), "copy".to_string()]);
+            } else {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
+            }
+        } else if precise_cut {
+            args.extend(enc.ffmpeg_video_only_args().iter().map(|s| (*s).to_string()));
+            if can_copy_audio_to_mp4(input_path) {
+                args.extend(["-c:a".to_string(), "copy".to_string()]);
+            } else {
+                args.extend([
+                    "-c:a".to_string(),
+                    "aac".to_string(),
+                    "-b:a".to_string(),
+                    "192k".to_string(),
+                ]);
+            }
+        } else {
+            args.extend([
+                "-c".to_string(),
+                "copy".to_string(),
+                "-avoid_negative_ts".to_string(),
+                "make_zero".to_string(),
+            ]);
+        }
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
         args.push(tmp_path.display().to_string());
         args
     };
 
     let chosen_enc = *active_encoder;
-    let first_args = build_args(chosen_enc);
-    let res = run_ffmpeg_cmd_with_progress(
+    let try_hwaccel = cfg!(windows) && chosen_enc.is_gpu() && (filter.is_some() || precise_cut);
+    let first_args = build_args(chosen_enc, try_hwaccel);
+    let mut res = run_ffmpeg_cmd_with_cancel_watch(
         ffmpeg_path,
         &first_args,
         Some(work_dir),
@@ -465,9 +714,32 @@ pub async fn run_ffmpeg_render_ratio(
         total,
         label,
         event_tx,
-        cancel_rx,
+        cancel_watch.clone(),
     )
     .await;
+
+    if let Err(FfmpegRunError::Failed(_)) = &res {
+        if try_hwaccel {
+            let _ = std::fs::remove_file(&tmp_path);
+            let _ = event_tx.send(DownloadEvent::Log(format!(
+                "Decode GPU d3d11va gagal untuk \"{label}\", mencoba ulang dengan decode CPU + encode {}...",
+                chosen_enc.display_label()
+            )));
+            let no_hwaccel_args = build_args(chosen_enc, false);
+            res = run_ffmpeg_cmd_with_cancel_watch(
+                ffmpeg_path,
+                &no_hwaccel_args,
+                Some(work_dir),
+                expected_dur,
+                idx,
+                total,
+                label,
+                event_tx,
+                cancel_watch.clone(),
+            )
+            .await;
+        }
+    }
 
     let final_res = match res {
         Ok(()) => Ok(()),
@@ -475,19 +747,21 @@ pub async fn run_ffmpeg_render_ratio(
             let _ = std::fs::remove_file(&tmp_path);
             return Err(FfmpegRunError::Cancelled);
         }
-        Err(FfmpegRunError::Failed(err)) if chosen_enc.is_gpu() => {
+        Err(FfmpegRunError::Failed(err))
+            if chosen_enc.is_gpu() && (filter.is_some() || precise_cut) =>
+        {
             let _ = std::fs::remove_file(&tmp_path);
             *active_encoder = GpuEncoder::Cpu;
             let _ = event_tx.send(DownloadEvent::Log(format!(
-                "Encoder {} gagal saat post-process ({err}), otomatis beralih ke CPU (libx264)...",
+                "Encoder {} gagal memproses \"{label}\" ({err}), otomatis beralih ke CPU (libx264)...",
                 chosen_enc.display_label()
             )));
             let _ = event_tx.send(DownloadEvent::EncoderFallback {
                 from: chosen_enc,
                 to: GpuEncoder::Cpu,
             });
-            let retry_args = build_args(GpuEncoder::Cpu);
-            run_ffmpeg_cmd_with_progress(
+            let retry_args = build_args(GpuEncoder::Cpu, false);
+            run_ffmpeg_cmd_with_cancel_watch(
                 ffmpeg_path,
                 &retry_args,
                 Some(work_dir),
@@ -496,7 +770,7 @@ pub async fn run_ffmpeg_render_ratio(
                 total,
                 label,
                 event_tx,
-                cancel_rx,
+                cancel_watch,
             )
             .await
         }
@@ -523,7 +797,7 @@ pub async fn run_ffmpeg_render_ratio(
 
 fn compose_video_filter(
     vf_base: Option<&str>,
-    sub_spec: Option<SubtitleBurnSpec<'_>>,
+    sub_spec: Option<&SubtitleBurnSpec>,
 ) -> Option<String> {
     let base = vf_base.map(str::trim).filter(|s| !s.is_empty());
     let sub = sub_spec.and_then(|spec| match spec {
@@ -567,12 +841,44 @@ pub fn build_local_ffmpeg_args(
     webcam_corner: WebcamCorner,
     encoder: GpuEncoder,
 ) -> Vec<String> {
+    build_local_ffmpeg_args_inner(
+        source_path,
+        output_path,
+        clip,
+        quality,
+        precise_cut,
+        aspect_ratio,
+        webcam_corner,
+        encoder,
+        cfg!(windows) && encoder.is_gpu(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_ffmpeg_args_inner(
+    source_path: &Path,
+    output_path: &Path,
+    clip: Option<&ClipPart>,
+    quality: QualityPreset,
+    precise_cut: bool,
+    aspect_ratio: AspectRatioMode,
+    webcam_corner: WebcamCorner,
+    encoder: GpuEncoder,
+    use_hwaccel: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "info".to_string(),
     ];
+
+    let will_reencode_video =
+        quality != QualityPreset::AudioMp3 && (precise_cut || aspect_ratio.is_vertical());
+    if use_hwaccel && will_reencode_video {
+        args.push("-hwaccel".to_string());
+        args.push("d3d11va".to_string());
+    }
 
     if let Some(part) = clip {
         let start = part.start_sec.max(0.0);
@@ -592,17 +898,35 @@ pub fn build_local_ffmpeg_args(
                 .iter()
                 .map(|s| (*s).to_string()),
         );
-    } else if precise_cut || aspect_ratio.is_vertical() {
+    } else if will_reencode_video {
         if let Some(vf) = aspect_ratio.ffmpeg_vf_with_webcam(webcam_corner) {
             args.push("-vf".to_string());
-            args.push(vf.to_string());
+            args.push(vf);
         }
-        args.extend(encoder.ffmpeg_video_args().iter().map(|s| (*s).to_string()));
+        args.extend(encoder.ffmpeg_video_only_args().iter().map(|s| (*s).to_string()));
+        if can_copy_audio_to_mp4(source_path) {
+            args.extend(["-c:a".to_string(), "copy".to_string()]);
+        } else {
+            args.extend([
+                "-c:a".to_string(),
+                "aac".to_string(),
+                "-b:a".to_string(),
+                "192k".to_string(),
+            ]);
+        }
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
     } else {
         args.extend(
-            ["-c", "copy", "-avoid_negative_ts", "make_zero"]
-                .iter()
-                .map(|s| (*s).to_string()),
+            [
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+                "-movflags",
+                "+faststart",
+            ]
+            .iter()
+            .map(|s| (*s).to_string()),
         );
     }
 
@@ -798,22 +1122,8 @@ pub async fn run_local_download_job(
 
             if let Err(FfmpegRunError::Failed(ref err_msg)) = outcome {
                 if uses_reencode && eff_enc.is_gpu() {
-                    active_encoder = GpuEncoder::Cpu;
-                    let _ = event_tx.send(DownloadEvent::Log(format!(
-                        "Encoder {} gagal memproses \"{label}\" ({err_msg}), otomatis beralih ke CPU (libx264)...",
-                        eff_enc.display_label()
-                    )));
-                    let _ = event_tx.send(DownloadEvent::EncoderFallback {
-                        from: eff_enc,
-                        to: GpuEncoder::Cpu,
-                    });
-                    let _ = event_tx.send(DownloadEvent::StartedPart {
-                        index: idx,
-                        total: total_steps,
-                        label: label.clone(),
-                        encoder: GpuEncoder::Cpu,
-                    });
-                    let retry_args = build_local_ffmpeg_args(
+                    let _ = std::fs::remove_file(&out_path);
+                    let no_hw_args = build_local_ffmpeg_args_inner(
                         source_path,
                         &out_path,
                         clip_opt.as_ref(),
@@ -821,11 +1131,12 @@ pub async fn run_local_download_job(
                         req.precise_cut,
                         primary_ratio,
                         req.webcam_corner,
-                        GpuEncoder::Cpu,
+                        eff_enc,
+                        false,
                     );
-                    outcome = run_ffmpeg_cmd_with_progress(
+                    let retry_same_enc = run_ffmpeg_cmd_with_progress(
                         &ffmpeg_path,
-                        &retry_args,
+                        &no_hw_args,
                         Some(&effective_output_dir),
                         *expected_dur,
                         idx,
@@ -835,6 +1146,50 @@ pub async fn run_local_download_job(
                         &mut cancel_rx,
                     )
                     .await;
+                    if retry_same_enc.is_ok()
+                        || matches!(retry_same_enc, Err(FfmpegRunError::Cancelled))
+                    {
+                        outcome = retry_same_enc;
+                    } else {
+                        active_encoder = GpuEncoder::Cpu;
+                        let _ = event_tx.send(DownloadEvent::Log(format!(
+                            "Encoder {} gagal memproses \"{label}\" ({err_msg}), otomatis beralih ke CPU (libx264)...",
+                            eff_enc.display_label()
+                        )));
+                        let _ = event_tx.send(DownloadEvent::EncoderFallback {
+                            from: eff_enc,
+                            to: GpuEncoder::Cpu,
+                        });
+                        let _ = event_tx.send(DownloadEvent::StartedPart {
+                            index: idx,
+                            total: total_steps,
+                            label: label.clone(),
+                            encoder: GpuEncoder::Cpu,
+                        });
+                        let retry_args = build_local_ffmpeg_args_inner(
+                            source_path,
+                            &out_path,
+                            clip_opt.as_ref(),
+                            req.quality,
+                            req.precise_cut,
+                            primary_ratio,
+                            req.webcam_corner,
+                            GpuEncoder::Cpu,
+                            false,
+                        );
+                        outcome = run_ffmpeg_cmd_with_progress(
+                            &ffmpeg_path,
+                            &retry_args,
+                            Some(&effective_output_dir),
+                            *expected_dur,
+                            idx,
+                            total_steps,
+                            label,
+                            &event_tx,
+                            &mut cancel_rx,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -860,102 +1215,14 @@ pub async fn run_local_download_job(
             continue;
         }
 
-        // Multi-ratio / Subtitle / PodcastAutoSpeaker pipeline:
-        // Step 1: Cut clean 16:9 intermediate clip (or use source_path directly for FullVideo)
-        let temp_clip_path = effective_output_dir.join(format!("_clipper_src_{idx}.mp4"));
-        let base_input_path: PathBuf = if let Some(part) = clip_opt {
-            let first_step_idx = idx * ratios.len();
-            let cut_enc = if req.precise_cut {
-                active_encoder
-            } else {
-                GpuEncoder::Cpu
-            };
-            let _ = event_tx.send(DownloadEvent::StartedPart {
-                index: first_step_idx,
-                total: total_steps,
-                label: format!("{label} (potong sumber)"),
-                encoder: cut_enc,
-            });
-            let cut_args = build_local_ffmpeg_args(
-                source_path,
-                &temp_clip_path,
-                Some(part),
-                req.quality,
-                req.precise_cut,
-                AspectRatioMode::Original,
-                req.webcam_corner,
-                cut_enc,
-            );
-            let mut cut_res = run_ffmpeg_cmd_with_progress(
-                &ffmpeg_path,
-                &cut_args,
-                Some(&effective_output_dir),
-                *expected_dur,
-                first_step_idx,
-                total_steps,
-                label,
-                &event_tx,
-                &mut cancel_rx,
-            )
-            .await;
+        // Single-pass local pipeline (zero intermediate re-encode):
+        // Whisper, dynamic webcam/speaker analysis, and framing read directly from `source_path` at `clip_range`.
+        let clip_range = clip_opt.as_ref().map(|part| {
+            let start = part.start_sec.max(0.0);
+            let dur = (part.end_sec - start).max(0.1);
+            (start, dur)
+        });
 
-            if let Err(FfmpegRunError::Failed(ref err_msg)) = cut_res {
-                if req.precise_cut && cut_enc.is_gpu() {
-                    active_encoder = GpuEncoder::Cpu;
-                    let _ = event_tx.send(DownloadEvent::Log(format!(
-                        "Encoder {} gagal memotong \"{label}\" ({err_msg}), otomatis beralih ke CPU (libx264)...",
-                        cut_enc.display_label()
-                    )));
-                    let _ = event_tx.send(DownloadEvent::EncoderFallback {
-                        from: cut_enc,
-                        to: GpuEncoder::Cpu,
-                    });
-                    let retry_args = build_local_ffmpeg_args(
-                        source_path,
-                        &temp_clip_path,
-                        Some(part),
-                        req.quality,
-                        req.precise_cut,
-                        AspectRatioMode::Original,
-                        req.webcam_corner,
-                        GpuEncoder::Cpu,
-                    );
-                    cut_res = run_ffmpeg_cmd_with_progress(
-                        &ffmpeg_path,
-                        &retry_args,
-                        Some(&effective_output_dir),
-                        *expected_dur,
-                        first_step_idx,
-                        total_steps,
-                        label,
-                        &event_tx,
-                        &mut cancel_rx,
-                    )
-                    .await;
-                }
-            }
-
-            if let Err(e) = cut_res {
-                let _ = std::fs::remove_file(&temp_clip_path);
-                match e {
-                    FfmpegRunError::Cancelled => {
-                        let _ = event_tx.send(DownloadEvent::Cancelled);
-                        return;
-                    }
-                    FfmpegRunError::Failed(msg) => {
-                        let _ = event_tx.send(DownloadEvent::Error(format!(
-                            "Gagal memotong \"{label}\": {msg}"
-                        )));
-                        return;
-                    }
-                }
-            }
-            temp_clip_path.clone()
-        } else {
-            source_path.to_path_buf()
-        };
-
-        // Step 2: Optional Whisper AI transcription (once per clip across all ratios)
         let mut timed_words: Vec<TimedWord> = Vec::new();
         if req.subtitle_mode != SubtitleMode::Off {
             if let (Some(w_bin), Some(w_model)) =
@@ -965,7 +1232,8 @@ pub async fn run_local_download_job(
                     &ffmpeg_path,
                     w_bin,
                     w_model,
-                    &base_input_path,
+                    source_path,
+                    clip_range,
                     &effective_output_dir,
                     req.subtitle_lang,
                     *expected_dur,
@@ -981,7 +1249,6 @@ pub async fn run_local_download_job(
                         timed_words = words;
                     }
                     Err(FfmpegRunError::Cancelled) => {
-                        let _ = std::fs::remove_file(&temp_clip_path);
                         cleanup_whisper_temp_files(&effective_output_dir);
                         let _ = event_tx.send(DownloadEvent::Cancelled);
                         return;
@@ -1002,7 +1269,57 @@ pub async fn run_local_download_job(
 
         let srt_cache = (!timed_words.is_empty()).then(|| timed_words_to_srt(&timed_words));
 
-        // Step 3: Render each selected ratio from the base clip
+        let cmd_file_path = effective_output_dir.join(CAM_CMD_FILENAME);
+        let gaming_cmd_path = effective_output_dir.join(GAMING_CAM_CMD_FILENAME);
+        let _ = std::fs::remove_file(&cmd_file_path);
+        let _ = std::fs::remove_file(&gaming_cmd_path);
+
+        let mut podcast_dynamic_vf: Option<String> = None;
+        if ratios.iter().any(|r| r.uses_dynamic_speaker_tracking()) {
+            let _ = event_tx.send(DownloadEvent::Log(
+                "Menganalisis pembicara aktif (Podcast Auto-Kamera)...".to_string(),
+            ));
+            podcast_dynamic_vf =
+                match analyze_podcast_speakers(&ffmpeg_path, source_path, clip_range).await {
+                    Ok(cuts)
+                        if std::fs::write(&cmd_file_path, format_sendcmd_script(&cuts)).is_ok() =>
+                    {
+                        let _ = event_tx.send(DownloadEvent::Log(format!(
+                            "Podcast Auto-Kamera: {} pergantian kamera terdeteksi.",
+                            cuts.len()
+                        )));
+                        Some(PODCAST_AUTO_SPEAKER_VF.to_string())
+                    }
+                    _ => AspectRatioMode::VerticalCrop.ffmpeg_vf(),
+                };
+        }
+
+        let mut gaming_auto_vf: Option<String> = None;
+        if ratios.contains(&AspectRatioMode::GamingWebcam)
+            && req.webcam_corner == WebcamCorner::AutoFace
+        {
+            let _ = event_tx.send(DownloadEvent::Log(
+                "Mendeteksi posisi wajah/webcam otomatis di seluruh layar (Gaming AutoFace)..."
+                    .to_string(),
+            ));
+            gaming_auto_vf =
+                match analyze_gaming_webcam(&ffmpeg_path, source_path, clip_range).await {
+                    Ok(keys)
+                        if std::fs::write(&gaming_cmd_path, format_gaming_sendcmd_script(&keys))
+                            .is_ok() =>
+                    {
+                        let _ = event_tx.send(DownloadEvent::Log(format!(
+                            "Gaming AutoFace: {} posisi webcam terdeteksi.",
+                            keys.len()
+                        )));
+                        Some(GAMING_AUTO_WEBCAM_VF.to_string())
+                    }
+                    _ => AspectRatioMode::GamingWebcam
+                        .ffmpeg_vf_with_webcam(WebcamCorner::BottomLeft),
+                };
+        }
+
+        let mut jobs: Vec<RatioRenderJob> = Vec::with_capacity(ratios.len());
         for (r_idx, &ratio) in ratios.iter().enumerate() {
             let step_idx = idx * ratios.len() + r_idx;
             let step_label = if multi_ratio {
@@ -1011,13 +1328,6 @@ pub async fn run_local_download_job(
                 label.clone()
             };
             let out_path = ratio_output_path(&effective_output_dir, stem, ratio, multi_ratio, "mp4");
-
-            let _ = event_tx.send(DownloadEvent::StartedPart {
-                index: step_idx,
-                total: total_steps,
-                label: step_label.clone(),
-                encoder: active_encoder,
-            });
 
             if req.subtitle_mode == SubtitleMode::DownloadSrt {
                 if let Some(ref srt_txt) = srt_cache {
@@ -1033,62 +1343,30 @@ pub async fn run_local_download_job(
                 }
             }
 
-            let cmd_file_path = effective_output_dir.join(CAM_CMD_FILENAME);
-            let gaming_cmd_path = effective_output_dir.join(GAMING_CAM_CMD_FILENAME);
-            let _ = std::fs::remove_file(&cmd_file_path);
-            let _ = std::fs::remove_file(&gaming_cmd_path);
-
             let vf_base: Option<String> = if ratio.uses_dynamic_speaker_tracking() {
-                let _ = event_tx.send(DownloadEvent::Log(
-                    "Menganalisis pembicara aktif (Podcast Auto-Kamera)...".to_string(),
-                ));
-                match analyze_podcast_speakers(&ffmpeg_path, &base_input_path).await {
-                    Ok(cuts)
-                        if std::fs::write(&cmd_file_path, format_sendcmd_script(&cuts)).is_ok() =>
-                    {
-                        let _ = event_tx.send(DownloadEvent::Log(format!(
-                            "Podcast Auto-Kamera: {} pergantian kamera terdeteksi.",
-                            cuts.len()
-                        )));
-                        Some(PODCAST_AUTO_SPEAKER_VF.to_string())
-                    }
-                    _ => AspectRatioMode::VerticalCrop.ffmpeg_vf(),
-                }
+                podcast_dynamic_vf.clone()
             } else if ratio == AspectRatioMode::GamingWebcam
                 && req.webcam_corner == WebcamCorner::AutoFace
             {
-                let _ = event_tx.send(DownloadEvent::Log(
-                    "Mendeteksi posisi wajah/webcam otomatis di seluruh layar (Gaming AutoFace)..."
-                        .to_string(),
-                ));
-                match analyze_gaming_webcam(&ffmpeg_path, &base_input_path).await {
-                    Ok(keys)
-                        if std::fs::write(&gaming_cmd_path, format_gaming_sendcmd_script(&keys))
-                            .is_ok() =>
-                    {
-                        let _ = event_tx.send(DownloadEvent::Log(format!(
-                            "Gaming AutoFace: {} posisi webcam terdeteksi.",
-                            keys.len()
-                        )));
-                        Some(GAMING_AUTO_WEBCAM_VF.to_string())
-                    }
-                    _ => AspectRatioMode::GamingWebcam
-                        .ffmpeg_vf_with_webcam(WebcamCorner::BottomLeft),
-                }
+                gaming_auto_vf.clone()
             } else {
                 ratio.ffmpeg_vf_with_webcam(req.webcam_corner)
             };
 
-            let tmp_ass_path = effective_output_dir.join("_clipper_sub_tmp.ass");
-            let tmp_srt_path = effective_output_dir.join("_clipper_sub_tmp.srt");
+            let ass_name = format!("_clipper_sub_tmp_{r_idx}.ass");
+            let srt_name = format!("_clipper_sub_tmp_{r_idx}.srt");
+            let tmp_ass_path = effective_output_dir.join(&ass_name);
+            let tmp_srt_path = effective_output_dir.join(&srt_name);
             let _ = std::fs::remove_file(&tmp_ass_path);
             let _ = std::fs::remove_file(&tmp_srt_path);
 
+            let mut temp_cleanup = Vec::new();
             let sub_spec = match req.subtitle_mode {
                 SubtitleMode::CapCutAutoCaption if !timed_words.is_empty() => {
                     let ass_txt = generate_capcut_ass(&timed_words, ratio.is_vertical());
                     if std::fs::write(&tmp_ass_path, ass_txt).is_ok() {
-                        Some(SubtitleBurnSpec::Ass("_clipper_sub_tmp.ass"))
+                        temp_cleanup.push(tmp_ass_path);
+                        Some(SubtitleBurnSpec::Ass(ass_name))
                     } else {
                         None
                     }
@@ -1098,7 +1376,8 @@ pub async fn run_local_download_job(
                         if !srt_txt.trim().is_empty()
                             && std::fs::write(&tmp_srt_path, srt_txt).is_ok()
                         {
-                            Some(SubtitleBurnSpec::Srt("_clipper_sub_tmp.srt"))
+                            temp_cleanup.push(tmp_srt_path);
+                            Some(SubtitleBurnSpec::Srt(srt_name))
                         } else {
                             None
                         }
@@ -1109,55 +1388,49 @@ pub async fn run_local_download_job(
                 _ => None,
             };
 
-            let render_res = run_ffmpeg_render_ratio(
-                &ffmpeg_path,
-                &base_input_path,
-                &out_path,
-                &effective_output_dir,
-                vf_base.as_deref(),
-                sub_spec,
-                *expected_dur,
+            jobs.push(RatioRenderJob {
                 step_idx,
-                total_steps,
-                &step_label,
-                &mut active_encoder,
-                &event_tx,
-                &mut cancel_rx,
-            )
-            .await;
+                step_label,
+                input_path: source_path.to_path_buf(),
+                output_path: out_path,
+                clip_range,
+                precise_cut: req.precise_cut,
+                vf_base,
+                sub_spec,
+                temp_cleanup,
+            });
+        }
 
-            let _ = std::fs::remove_file(&cmd_file_path);
-            let _ = std::fs::remove_file(&gaming_cmd_path);
-            let _ = std::fs::remove_file(&tmp_ass_path);
-            let _ = std::fs::remove_file(&tmp_srt_path);
+        let batch_res = execute_ratio_renders_batch(
+            &ffmpeg_path,
+            &effective_output_dir,
+            *expected_dur,
+            total_steps,
+            jobs,
+            &mut active_encoder,
+            &event_tx,
+            &mut cancel_rx,
+        )
+        .await;
 
-            match render_res {
-                Ok(final_path) => {
-                    let _ = event_tx.send(DownloadEvent::PartFinished {
-                        index: step_idx,
-                        output_path: Some(final_path),
-                    });
-                }
-                Err(FfmpegRunError::Cancelled) => {
-                    let _ = std::fs::remove_file(&out_path);
-                    let _ = std::fs::remove_file(&temp_clip_path);
-                    cleanup_whisper_temp_files(&effective_output_dir);
+        let _ = std::fs::remove_file(&cmd_file_path);
+        let _ = std::fs::remove_file(&gaming_cmd_path);
+        cleanup_whisper_temp_files(&effective_output_dir);
+
+        if let Err(err) = batch_res {
+            match err {
+                FfmpegRunError::Cancelled => {
                     let _ = event_tx.send(DownloadEvent::Cancelled);
                     return;
                 }
-                Err(FfmpegRunError::Failed(msg)) => {
-                    let _ = std::fs::remove_file(&temp_clip_path);
-                    cleanup_whisper_temp_files(&effective_output_dir);
+                FfmpegRunError::Failed(msg) => {
                     let _ = event_tx.send(DownloadEvent::Error(format!(
-                        "Gagal memproses \"{step_label}\": {msg}"
+                        "Gagal memproses \"{label}\": {msg}"
                     )));
                     return;
                 }
             }
         }
-
-        let _ = std::fs::remove_file(&temp_clip_path);
-        cleanup_whisper_temp_files(&effective_output_dir);
     }
 
     let _ = event_tx.send(DownloadEvent::AllFinished {
@@ -1261,9 +1534,11 @@ mod tests {
 
         let f = compose_video_filter(
             Some("scale=1080:1920"),
-            Some(SubtitleBurnSpec::Ass("_clipper_sub_tmp.ass")),
+            Some(&SubtitleBurnSpec::Ass("_clipper_sub_tmp.ass".to_string())),
         )
         .unwrap();
         assert_eq!(f, "scale=1080:1920,ass=_clipper_sub_tmp.ass");
+        assert!(can_copy_audio_to_mp4(Path::new("video.mp4")));
+        assert!(!can_copy_audio_to_mp4(Path::new("video.webm")));
     }
 }
