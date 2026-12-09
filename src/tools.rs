@@ -304,6 +304,24 @@ impl ToolsState {
     pub fn whisper_ready(&self) -> bool {
         self.whisper.found && self.whisper_model.found
     }
+
+    pub fn required_tools_ready(&self) -> bool {
+        self.ffmpeg.found && self.ytdlp.found && self.deno.found
+    }
+
+    pub fn missing_required_tools(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.ffmpeg.found {
+            missing.push("ffmpeg");
+        }
+        if !self.ytdlp.found {
+            missing.push("yt-dlp");
+        }
+        if !self.deno.found {
+            missing.push("deno");
+        }
+        missing
+    }
 }
 
 /// Returns `%LOCALAPPDATA%\Clipper\Clipper\data\bin` (or platform equivalent) where managed tools live.
@@ -1572,5 +1590,56 @@ mod tests {
             pick_whisper_windows_asset_url(&json).as_deref(),
             Some("https://example.com/whisper-bin-x64.zip")
         );
+    }
+
+    #[test]
+    fn test_required_tools_ready_and_missing() {
+        let found = || ToolStatus {
+            found: true,
+            path: Some(PathBuf::from("tool.exe")),
+            version: Some("1.0".to_string()),
+        };
+
+        let none = ToolsState::default();
+        assert!(!none.required_tools_ready());
+        assert_eq!(
+            none.missing_required_tools(),
+            vec!["ffmpeg", "yt-dlp", "deno"]
+        );
+
+        let no_deno = ToolsState {
+            ffmpeg: found(),
+            ytdlp: found(),
+            ..Default::default()
+        };
+        assert!(!no_deno.required_tools_ready());
+        assert_eq!(no_deno.missing_required_tools(), vec!["deno"]);
+
+        let no_ffmpeg = ToolsState {
+            ytdlp: found(),
+            deno: found(),
+            ..Default::default()
+        };
+        assert!(!no_ffmpeg.required_tools_ready());
+        assert_eq!(no_ffmpeg.missing_required_tools(), vec!["ffmpeg"]);
+
+        let no_ytdlp = ToolsState {
+            ffmpeg: found(),
+            deno: found(),
+            ..Default::default()
+        };
+        assert!(!no_ytdlp.required_tools_ready());
+        assert_eq!(no_ytdlp.missing_required_tools(), vec!["yt-dlp"]);
+
+        let all_ready_with_warnings = ToolsState {
+            ffmpeg: found(),
+            ytdlp: found(),
+            deno: found(),
+            ffmpeg_known_bug: true,
+            ytdlp_outdated: true,
+            ..Default::default()
+        };
+        assert!(all_ready_with_warnings.required_tools_ready());
+        assert!(all_ready_with_warnings.missing_required_tools().is_empty());
     }
 }

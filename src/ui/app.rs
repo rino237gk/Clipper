@@ -1002,7 +1002,7 @@ impl ClipperApp {
     }
 
     fn start_fetch_video(&mut self, ctx: &egui::Context) {
-        if self.fetching_info {
+        if !self.tools.required_tools_ready() || self.fetching_info {
             return;
         }
         let raw = self.url_input.trim().to_string();
@@ -1045,7 +1045,7 @@ impl ClipperApp {
     }
 
     fn start_probe_local_video(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if self.fetching_info || self.is_downloading() {
+        if !self.tools.required_tools_ready() || self.fetching_info || self.is_downloading() {
             return;
         }
         self.fetching_info = true;
@@ -1063,7 +1063,7 @@ impl ClipperApp {
     }
 
     fn start_expand_queue_urls(&mut self, ctx: &egui::Context) {
-        if self.expanding_queue {
+        if !self.tools.required_tools_ready() || self.expanding_queue {
             return;
         }
         let raw = self.queue_input.trim().to_string();
@@ -1519,7 +1519,7 @@ impl ClipperApp {
     }
 
     fn start_download(&mut self, ctx: &egui::Context) {
-        if self.is_downloading() {
+        if !self.tools.required_tools_ready() || self.is_downloading() {
             return;
         }
         self.stop_preview_playback();
@@ -1641,7 +1641,20 @@ impl ClipperApp {
         matches!(self.download_status, DownloadStatus::Downloading { .. })
     }
 
+    fn start_install_all_required_tools(&mut self, ctx: &egui::Context) {
+        if !self.tools.ffmpeg.found && !self.installing_ffmpeg {
+            self.start_install_ffmpeg(ctx);
+        }
+        if !self.tools.ytdlp.found && !self.updating_ytdlp {
+            self.start_update_ytdlp(ctx);
+        }
+        if !self.tools.deno.found && !self.installing_deno {
+            self.start_install_deno(ctx);
+        }
+    }
+
     fn render_sidebar(&mut self, ctx: &egui::Context, pal: &Palette) {
+        let tools_locked = !self.tools.required_tools_ready();
         egui::SidePanel::left("nav_rail")
             .exact_width(72.0)
             .resizable(false)
@@ -1656,64 +1669,66 @@ impl ClipperApp {
                     brand_logo(ui, &self.assets.logo);
                     ui.add_space(18.0);
 
-                    if nav_rail_item(
-                        ui,
-                        &self.assets.nav_home,
-                        "Home",
-                        self.active_tab == ActiveTab::Home,
-                        false,
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        self.active_tab = ActiveTab::Home;
-                    }
+                    ui.add_enabled_ui(!tools_locked, |ui| {
+                        if nav_rail_item(
+                            ui,
+                            &self.assets.nav_home,
+                            "Home",
+                            self.active_tab == ActiveTab::Home,
+                            false,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            self.active_tab = ActiveTab::Home;
+                        }
 
-                    ui.add_space(4.0);
-                    if nav_rail_item(
-                        ui,
-                        &self.assets.ic_chapters,
-                        "Antrean",
-                        self.active_tab == ActiveTab::Queue,
-                        !self.queue.is_empty(),
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        self.stop_preview_playback();
-                        self.active_tab = ActiveTab::Queue;
-                    }
+                        ui.add_space(4.0);
+                        if nav_rail_item(
+                            ui,
+                            &self.assets.ic_chapters,
+                            "Antrean",
+                            self.active_tab == ActiveTab::Queue,
+                            !self.queue.is_empty(),
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            self.stop_preview_playback();
+                            self.active_tab = ActiveTab::Queue;
+                        }
 
-                    ui.add_space(4.0);
-                    if nav_rail_item(
-                        ui,
-                        &self.assets.nav_results,
-                        "Hasil",
-                        self.active_tab == ActiveTab::Results,
-                        false,
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        self.stop_preview_playback();
-                        self.refresh_results_cache();
-                        self.active_tab = ActiveTab::Results;
-                    }
+                        ui.add_space(4.0);
+                        if nav_rail_item(
+                            ui,
+                            &self.assets.nav_results,
+                            "Hasil",
+                            self.active_tab == ActiveTab::Results,
+                            false,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            self.stop_preview_playback();
+                            self.refresh_results_cache();
+                            self.active_tab = ActiveTab::Results;
+                        }
 
-                    ui.add_space(4.0);
-                    if nav_rail_item(
-                        ui,
-                        &self.assets.nav_logs,
-                        "Log",
-                        self.active_tab == ActiveTab::Logs,
-                        !self.logs.is_empty(),
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        self.stop_preview_playback();
-                        self.active_tab = ActiveTab::Logs;
-                    }
+                        ui.add_space(4.0);
+                        if nav_rail_item(
+                            ui,
+                            &self.assets.nav_logs,
+                            "Log",
+                            self.active_tab == ActiveTab::Logs,
+                            !self.logs.is_empty(),
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            self.stop_preview_playback();
+                            self.active_tab = ActiveTab::Logs;
+                        }
+                    });
                 });
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
@@ -1772,7 +1787,8 @@ impl ClipperApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_reset = !self.is_downloading() && !self.fetching_info;
+                        let tools_locked = !self.tools.required_tools_ready();
+                        let can_reset = !tools_locked && !self.is_downloading() && !self.fetching_info;
                         if ui
                             .add_enabled(
                                 can_reset,
@@ -2027,6 +2043,256 @@ impl ClipperApp {
                 }
             });
         ui.add_space(10.0);
+    }
+
+    fn render_required_tools_lock_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+    ) {
+        let missing_list = self.tools.missing_required_tools();
+        let missing_count = missing_list.len();
+        let ready_count = 3usize.saturating_sub(missing_count);
+
+        let ffmpeg_found = self.tools.ffmpeg.found;
+        let ytdlp_found = self.tools.ytdlp.found;
+        let deno_found = self.tools.deno.found;
+
+        let ffmpeg_ver = self.tools.ffmpeg.version.clone();
+        let ytdlp_ver = self.tools.ytdlp.version.clone();
+        let deno_ver = self.tools.deno.version.clone();
+
+        let installing_ffmpeg = self.installing_ffmpeg;
+        let updating_ytdlp = self.updating_ytdlp;
+        let installing_deno = self.installing_deno;
+
+        let any_missing_idle = (!ffmpeg_found && !installing_ffmpeg)
+            || (!ytdlp_found && !updating_ytdlp)
+            || (!deno_found && !installing_deno);
+
+        let mut trigger_install_all = false;
+        let mut trigger_ffmpeg = false;
+        let mut trigger_ytdlp = false;
+        let mut trigger_deno = false;
+        let mut trigger_recheck = false;
+        let mut trigger_open_settings = false;
+        let mut picked_custom_ffmpeg: Option<PathBuf> = None;
+        let mut picked_custom_ytdlp: Option<PathBuf> = None;
+        let mut picked_custom_deno: Option<PathBuf> = None;
+
+        let card_w = (ui.available_width() - 16.0).clamp(360.0, 660.0);
+
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.allocate_ui(Vec2::new(card_w, ui.available_height()), |ui| {
+                card_frame(pal).show(ui, |ui| {
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        // Top status badges
+                        ui.horizontal_wrapped(|ui| {
+                            let red_fill = Color32::from_rgba_unmultiplied(
+                                STATUS_RED.r(),
+                                STATUS_RED.g(),
+                                STATUS_RED.b(),
+                                28,
+                            );
+                            egui::Frame::new()
+                                .fill(red_fill)
+                                .stroke(Stroke::new(1.0_f32, STATUS_RED))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("AKSES DIKUNCI · ALAT WAJIB BELUM LENGKAP")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(STATUS_RED),
+                                    );
+                                });
+
+                            pill_frame(pal).show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{ready_count} / 3 Terpasang"))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("Pasang FFmpeg, yt-dlp, & Deno Terlebih Dahulu")
+                                .size(21.0)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Ketiga alat ini wajib terpasang agar Clipper dapat mengunduh, memotong, dan merender video. Semua input dan fitur utama dikunci hingga ketiganya siap.",
+                            )
+                            .size(12.5)
+                            .color(pal.muted),
+                        );
+
+                        ui.add_space(14.0);
+                        if any_missing_idle {
+                            if ui
+                                .add(
+                                    lime_button(&format!(
+                                        "Pasang Semua Alat Wajib ({missing_count} tersisa)"
+                                    ))
+                                    .min_size(Vec2::new(ui.available_width(), 38.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_install_all = true;
+                            }
+                        } else {
+                            egui::Frame::new()
+                                .fill(pal.control)
+                                .stroke(Stroke::new(1.0_f32, pal.accent))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 9))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(
+                                                "Sedang memasang alat wajib secara otomatis...",
+                                            )
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal.text),
+                                        );
+                                    });
+                                });
+                        }
+
+                        ui.add_space(12.0);
+
+                        // 1. FFmpeg
+                        render_mandatory_tool_card(
+                            ui,
+                            pal,
+                            "FFmpeg",
+                            "Mesin pemotong video, penggabung audio-video, rasio 9:16, & render GPU",
+                            &self.assets.tool_ffmpeg,
+                            ffmpeg_found,
+                            ffmpeg_ver.as_deref(),
+                            installing_ffmpeg,
+                            &self.ffmpeg_install_status,
+                            self.ffmpeg_install_percent,
+                            self.ffmpeg_install_error.as_deref(),
+                            &mut trigger_ffmpeg,
+                            &mut picked_custom_ffmpeg,
+                        );
+
+                        ui.add_space(8.0);
+
+                        // 2. yt-dlp
+                        render_mandatory_tool_card(
+                            ui,
+                            pal,
+                            "yt-dlp",
+                            "Pengambil metadata, daftar format, subtitle, & stream YouTube",
+                            &self.assets.tool_ytdlp,
+                            ytdlp_found,
+                            ytdlp_ver.as_deref(),
+                            updating_ytdlp,
+                            &self.ytdlp_update_status,
+                            self.ytdlp_update_percent,
+                            self.ytdlp_update_error.as_deref(),
+                            &mut trigger_ytdlp,
+                            &mut picked_custom_ytdlp,
+                        );
+
+                        ui.add_space(8.0);
+
+                        // 3. Deno
+                        render_mandatory_tool_card(
+                            ui,
+                            pal,
+                            "Deno",
+                            "Runtime JavaScript wajib untuk memproses halaman YouTube terbaru",
+                            &self.assets.tool_deno,
+                            deno_found,
+                            deno_ver.as_deref(),
+                            installing_deno,
+                            &self.deno_install_status,
+                            self.deno_install_percent,
+                            self.deno_install_error.as_deref(),
+                            &mut trigger_deno,
+                            &mut picked_custom_deno,
+                        );
+
+                        ui.add_space(12.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(secondary_button("Cek Ulang Alat", pal).min_size(Vec2::new(124.0, 32.0)))
+                                .clicked()
+                            {
+                                trigger_recheck = true;
+                            }
+                            if ui
+                                .add(secondary_button("Pengaturan Alat", pal).min_size(Vec2::new(132.0, 32.0)))
+                                .clicked()
+                            {
+                                trigger_open_settings = true;
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "Pemasangan otomatis menyimpan alat secara lokal di folder data Clipper tanpa mengubah sistem Windows. Aplikasi otomatis terbuka begitu ketiganya terpasang.",
+                            )
+                            .size(11.5)
+                            .color(pal.micro),
+                        );
+                    });
+                });
+            });
+        });
+
+        if trigger_install_all {
+            self.start_install_all_required_tools(ctx);
+        }
+        if trigger_ffmpeg {
+            self.start_install_ffmpeg(ctx);
+        }
+        if trigger_ytdlp {
+            self.start_update_ytdlp(ctx);
+        }
+        if trigger_deno {
+            self.start_install_deno(ctx);
+        }
+
+        let mut redetect = trigger_recheck;
+        if let Some(p) = picked_custom_ffmpeg {
+            self.config.custom_ffmpeg = Some(p);
+            self.config.save();
+            redetect = true;
+        }
+        if let Some(p) = picked_custom_ytdlp {
+            self.config.custom_ytdlp = Some(p);
+            self.config.save();
+            redetect = true;
+        }
+        if let Some(p) = picked_custom_deno {
+            self.config.custom_deno = Some(p);
+            self.config.save();
+            redetect = true;
+        }
+        if redetect {
+            self.tools = ToolsState::detect(&self.config);
+            self.start_probe_gpu_encoders(ctx);
+        }
+        if trigger_open_settings {
+            self.show_settings = true;
+        }
     }
 
     fn render_home_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
@@ -5988,8 +6254,10 @@ impl eframe::App for ClipperApp {
         self.process_bg_messages(ctx);
         self.poll_preview_player(ctx);
         let pal = Palette::dark();
+        let tools_locked = !self.tools.required_tools_ready();
 
-        if self.active_tab == ActiveTab::Home
+        if !tools_locked
+            && self.active_tab == ActiveTab::Home
             && self.video.is_some()
             && !self.show_settings
             && !self.show_help
@@ -6001,12 +6269,16 @@ impl eframe::App for ClipperApp {
             self.toggle_preview_playback(ctx);
         }
 
-        let (hovering_files, dropped_files) = ctx.input(|i| {
-            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone())
-        });
-        if let Some(path) = dropped_files.into_iter().find_map(|f| f.path) {
-            self.active_tab = ActiveTab::Home;
-            self.start_probe_local_video(ctx, path);
+        let (hovering_files, dropped_files) = if tools_locked {
+            (false, Vec::new())
+        } else {
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.clone()))
+        };
+        if !tools_locked {
+            if let Some(path) = dropped_files.into_iter().find_map(|f| f.path) {
+                self.active_tab = ActiveTab::Home;
+                self.start_probe_local_video(ctx, path);
+            }
         }
 
         self.render_sidebar(ctx, &pal);
@@ -6022,17 +6294,21 @@ impl eframe::App for ClipperApp {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.render_tool_alert_strip(ui, ctx, &pal);
-                        match self.active_tab {
-                            ActiveTab::Home => self.render_home_tab(ui, ctx, &pal),
-                            ActiveTab::Queue => self.render_queue_tab(ui, ctx, &pal),
-                            ActiveTab::Results => self.render_results_tab(ui, &pal),
-                            ActiveTab::Logs => self.render_logs_tab(ui, &pal),
+                        if tools_locked {
+                            self.render_required_tools_lock_screen(ui, ctx, &pal);
+                        } else {
+                            self.render_tool_alert_strip(ui, ctx, &pal);
+                            match self.active_tab {
+                                ActiveTab::Home => self.render_home_tab(ui, ctx, &pal),
+                                ActiveTab::Queue => self.render_queue_tab(ui, ctx, &pal),
+                                ActiveTab::Results => self.render_results_tab(ui, &pal),
+                                ActiveTab::Logs => self.render_logs_tab(ui, &pal),
+                            }
                         }
                     });
             });
 
-        if hovering_files && !self.is_downloading() && !self.fetching_info {
+        if !tools_locked && hovering_files && !self.is_downloading() && !self.fetching_info {
             egui::Area::new(egui::Id::new("drop_overlay"))
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -6062,8 +6338,10 @@ impl eframe::App for ClipperApp {
         }
 
         self.render_settings_modal(ctx, &pal);
-        self.render_ratio_preview_modal(ctx, &pal);
-        self.render_expanded_preview_modal(ctx, &pal);
+        if !tools_locked {
+            self.render_ratio_preview_modal(ctx, &pal);
+            self.render_expanded_preview_modal(ctx, &pal);
+        }
         self.render_help_modal(ctx, &pal);
     }
 }
@@ -7031,4 +7309,117 @@ fn render_tool_row(
             }
         });
     changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mandatory_tool_card(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    name: &str,
+    description: &str,
+    icon_tex: &TextureHandle,
+    found: bool,
+    version: Option<&str>,
+    installing: bool,
+    install_status: &str,
+    install_percent: Option<f32>,
+    install_error: Option<&str>,
+    trigger_install: &mut bool,
+    picked_custom_path: &mut Option<PathBuf>,
+) {
+    let border_col = if found {
+        Color32::from_rgba_unmultiplied(STATUS_GREEN.r(), STATUS_GREEN.g(), STATUS_GREEN.b(), 90)
+    } else if installing {
+        pal.accent
+    } else {
+        pal.control_border
+    };
+
+    egui::Frame::new()
+        .fill(pal.input_bg)
+        .stroke(Stroke::new(1.0_f32, border_col))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::new(icon_tex)
+                        .fit_to_exact_size(Vec2::new(28.0, 28.0))
+                        .corner_radius(CornerRadius::same(6)),
+                );
+                ui.add_space(4.0);
+
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(name).size(13.5).strong().color(pal.text));
+                        if found {
+                            ui.label(
+                                RichText::new("✓ Terpasang")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(STATUS_GREEN),
+                            );
+                            if let Some(ver) = version {
+                                let short_ver: String = ver.chars().take(28).collect();
+                                ui.label(RichText::new(short_ver).size(11.0).color(pal.micro));
+                            }
+                        } else if installing {
+                            ui.spinner();
+                            let pct = install_percent.unwrap_or(0.0);
+                            ui.label(
+                                RichText::new(format!("Memasang... {pct:.0}%"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(pal.accent),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("✕ Wajib dipasang")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(STATUS_RED),
+                            );
+                        }
+                    });
+                    ui.label(RichText::new(description).size(11.5).color(pal.muted));
+                });
+
+                if !found && !installing {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(secondary_button("Pilih .exe", pal).min_size(Vec2::new(82.0, 28.0)))
+                            .clicked()
+                        {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .add_filter("Executable", &["exe"])
+                                .pick_file()
+                            {
+                                *picked_custom_path = Some(file);
+                            }
+                        }
+                        if ui
+                            .add(lime_button("Pasang").min_size(Vec2::new(76.0, 28.0)))
+                            .clicked()
+                        {
+                            *trigger_install = true;
+                        }
+                    });
+                }
+            });
+
+            if installing {
+                ui.add_space(6.0);
+                let frac = (install_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(pal.accent)
+                        .text(install_status.to_string()),
+                );
+            }
+            if let Some(err) = install_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(11.5).color(STATUS_RED));
+            }
+        });
 }

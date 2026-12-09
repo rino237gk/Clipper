@@ -19,6 +19,7 @@
 ## Kenapa Clipper?
 
 - **Ringan & Native** — Dibangun dengan Rust (`eframe`/`egui`), bukan Electron. Buka cepat, hemat RAM, tanpa watermark, dan tanpa biaya langganan.
+- **Unduh & Render Super Cepat** — Mesin unduh paralel HTTP/1.1 ala *Prism* (`MP4 sidx` & `WebM Cues`) melewati pembatasan kecepatan single-stream YouTube, dipadukan dengan dekode & encode GPU untuk semua kelas VGA dari low-end hingga RTX 5060.
 - **100% Proses Lokal di PC** — Video dipotong, dirender, dan diberi subtitle langsung di komputer Anda dengan akselerasi GPU.
 - **Dibuat untuk Kreator Klip & Konten Pendek** — Mulai dari podcast 2 orang, livestream gaming dengan facecam, hingga video panjang ber-chapter semuanya bisa langsung diubah ke rasio `9:16` siap posting.
 
@@ -57,8 +58,13 @@ Pilih satu atau centang beberapa rasio sekaligus untuk dirender dalam satu kali 
 - **Tab Antrean**: Tempel banyak URL video sekaligus atau link **Playlist YouTube** untuk diproses berurutan.
 - **Video Lokal (Drag & Drop)**: Seret file video/audio langsung ke jendela aplikasi (`MP4`, `MKV`, `MOV`, `WEBM`, `AVI`, `MP3`, `M4A`) untuk dipotong, diubah rasio, atau diberi auto caption.
 
-### 6. Akselerasi GPU Otomatis & Manajemen Hasil
-- Otomatis mendeteksi GPU encoder yang tersedia (**NVIDIA NVENC**, **AMD AMF**, **Intel QuickSync**) saat mode **Potong Presisi / Render Rasio** aktif, dengan fallback aman ke CPU (`libx264`).
+### 6. Mesin Unduh Cepat (*Prism-Style*) & Optimasi Render Lintas GPU
+- **Prism Fast Clip (`MP4 sidx` & `WebM Cues`)**: Membaca indeks segmen langsung di awal stream lalu mengunduh hanya rentang byte klip via koneksi **HTTP/1.1 IPv4 paralel** terpisah (4 worker video + 2 worker audio pada `googlevideo.com`, chunk adaptif `4 MiB`) untuk melewati throttle single-stream YouTube, sekaligus mendukung unduh **Full Video** multi-koneksi dengan mux `-c copy`.
+- **Seleksi Format Progresif HTTPS & Cache 1× per Video**: Memilih stream HTTP(S) langsung dari metadata `yt-dlp` (menghindari stream HLS `m3u8` yang lambat) dengan urutan codec ramah hardware-decode lintas GPU (`H.264 → VP9 → AV1`) + audio `AAC`/`M4A`, serta meng-*cache* URL & indeks segmen **1× per video** untuk seluruh daftar Part.
+- **Render GPU/CPU Tanpa Bottleneck (Low-End hingga High-End)**: Mendukung dekode hardware (`-hwaccel d3d11va`) dan preset encoder cepat (**NVIDIA NVENC** `-preset p2`, **AMD AMF** `-quality speed`, **Intel QuickSync** `-preset veryfast`, **CPU `libx264`** `-preset superfast`) dengan fallback otomatis ke CPU, *zero double re-encode*, `-c:a copy` + `-movflags +faststart`, ekspor paralel hingga 2 rasio sekaligus pada NVENC, serta efek `9:16 Blur BG` ringan (`270×480` downscale-blur).
+- **Stabilitas FFmpeg & Whisper**: Deteksi otomatis bug **FFmpeg 8.1** saat memotong section (dengan opsi 1-klik **FFmpeg 8.0.1 Stabil**), watchdog anti-macet, dan alokasi thread Whisper otomatis menyesuaikan jumlah core CPU.
+
+### 7. Manajemen Hasil, Cookies & Kontrol Lengkap
 - Menampilkan estimasi waktu render sebelum mulai serta **timer countdown live** saat proses berjalan.
 - **Cookies Browser** (`Chrome`, `Edge`, `Firefox`, `Brave`, `Opera`), opsi simpan **subfolder per video**, **suara notifikasi**, dan **Tab Hasil** untuk langsung memutar file, membuka folder di Windows Explorer, atau menghapus hasil.
 
@@ -124,8 +130,9 @@ Clipper/
 ├── src/
 │   ├── main.rs         # Entry point & konfigurasi window eframe
 │   ├── config.rs       # Konfigurasi persisten, preset kualitas, rasio & Whisper
-│   ├── ytdlp.rs        # Integrasi yt-dlp, ekstraksi heatmap, storyboard & stream preview
-│   ├── local_video.rs  # Probe & pemrosesan file video/audio lokal via FFmpeg
+│   ├── fast_dl.rs      # Mesin unduh paralel HTTP/1.1 & parser indeks segmen MP4 sidx / WebM Cues
+│   ├── ytdlp.rs        # Integrasi yt-dlp, seleksi format HTTPS, heatmap, storyboard & preview
+│   ├── local_video.rs  # Probe & pemrosesan file video/audio lokal via FFmpeg & render batch GPU
 │   ├── preview_player.rs # Live preview player (FFmpeg pipe + Windows winmm audio)
 │   ├── podcast.rs      # Deteksi layout pembicara & auto-switching kamera podcast
 │   ├── gaming.rs       # Deteksi webcam temporal lintas-frame untuk gameplay 9:16
