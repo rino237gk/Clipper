@@ -405,6 +405,383 @@ impl BrowserCookieSource {
     }
 }
 
+/// Returns true when the configured model selector means "auto-pick best & cheapest".
+pub fn is_auto_model(model: &str) -> bool {
+    let t = model.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto")
+}
+
+/// Supported BYOK (Bring Your Own Key) cloud and local AI providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AiProvider {
+    #[default]
+    Gemini,
+    OpenRouter,
+    Groq,
+    OpenAi,
+    DeepSeek,
+    Ollama,
+    CustomOpenAi,
+}
+
+impl AiProvider {
+    pub const ALL: [AiProvider; 7] = [
+        AiProvider::Gemini,
+        AiProvider::OpenRouter,
+        AiProvider::Groq,
+        AiProvider::OpenAi,
+        AiProvider::DeepSeek,
+        AiProvider::Ollama,
+        AiProvider::CustomOpenAi,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiProvider::Gemini => "Gemini",
+            AiProvider::OpenRouter => "OpenRouter",
+            AiProvider::Groq => "Groq",
+            AiProvider::OpenAi => "OpenAI",
+            AiProvider::DeepSeek => "DeepSeek",
+            AiProvider::Ollama => "Ollama (Lokal)",
+            AiProvider::CustomOpenAi => "Custom API",
+        }
+    }
+
+    pub fn short_hint(self) -> &'static str {
+        match self {
+            AiProvider::Gemini => {
+                "Google AI Studio (aistudio.google.com) — ada tier gratis & mendukung context 1 juta token untuk livestream panjang."
+            }
+            AiProvider::OpenRouter => {
+                "OpenRouter (openrouter.ai) — satu API key untuk puluhan model gratis & berbayar (Gemini, DeepSeek, Llama, Claude)."
+            }
+            AiProvider::Groq => {
+                "Groq Cloud (console.groq.com) — inferensi super cepat dengan tier gratis untuk Llama & Qwen."
+            }
+            AiProvider::OpenAi => {
+                "OpenAI Platform (platform.openai.com) — mendukung GPT-4o mini / GPT-4.1 dengan output JSON terstruktur."
+            }
+            AiProvider::DeepSeek => {
+                "DeepSeek API (platform.deepseek.com) — hemat biaya dan akurat memahami konteks panjang."
+            }
+            AiProvider::Ollama => {
+                "Ollama lokal 100% gratis & offline tanpa API key. Clipper dapat mendeteksi RAM/VRAM PC Anda, memasang Ollama, dan mengunduh model terbaik secara otomatis dalam 1 klik."
+            }
+            AiProvider::CustomOpenAi => {
+                "Endpoint OpenAI-compatible apa pun (LM Studio, vLLM, Together, Mistral, proxy internal)."
+            }
+        }
+    }
+
+    pub fn requires_api_key(self) -> bool {
+        !matches!(self, AiProvider::Ollama | AiProvider::CustomOpenAi)
+    }
+
+    pub fn uses_custom_base_url(self) -> bool {
+        matches!(self, AiProvider::Ollama | AiProvider::CustomOpenAi)
+    }
+
+    pub fn default_base_url(self) -> &'static str {
+        match self {
+            AiProvider::Gemini => "https://generativelanguage.googleapis.com",
+            AiProvider::OpenRouter => "https://openrouter.ai/api/v1",
+            AiProvider::Groq => "https://api.groq.com/openai/v1",
+            AiProvider::OpenAi => "https://api.openai.com/v1",
+            AiProvider::DeepSeek => "https://api.deepseek.com/v1",
+            AiProvider::Ollama => "http://localhost:11434",
+            AiProvider::CustomOpenAi => "http://localhost:1234/v1",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        "auto"
+    }
+
+    pub fn fallback_models(self) -> &'static [&'static str] {
+        match self {
+            AiProvider::Gemini => &[
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+            ],
+            AiProvider::OpenRouter => &[
+                "google/gemini-2.5-flash-lite",
+                "meta-llama/llama-3.3-70b-instruct:free",
+                "deepseek/deepseek-chat-v3-0324",
+                "openai/gpt-4o-mini",
+            ],
+            AiProvider::Groq => &[
+                "llama-3.3-70b-versatile",
+                "qwen/qwen3-32b",
+                "llama-3.1-8b-instant",
+            ],
+            AiProvider::OpenAi => &["gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1-nano"],
+            AiProvider::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
+            AiProvider::Ollama => &[
+                "qwen2.5:32b",
+                "gemma3:27b",
+                "qwen2.5:14b",
+                "gemma3:12b",
+                "qwen2.5:7b",
+                "gemma3:4b",
+                "qwen2.5:3b",
+                "qwen2.5:1.5b",
+            ],
+            AiProvider::CustomOpenAi => &[],
+        }
+    }
+
+    pub fn suggested_models(self) -> &'static [&'static str] {
+        match self {
+            AiProvider::Gemini => &[
+                "auto",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-2.5-flash-lite",
+            ],
+            AiProvider::OpenRouter => &[
+                "auto",
+                "google/gemini-2.5-flash-lite",
+                "deepseek/deepseek-chat-v3-0324",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            ],
+            AiProvider::Groq => &[
+                "auto",
+                "llama-3.3-70b-versatile",
+                "qwen/qwen3-32b",
+                "llama-3.1-8b-instant",
+            ],
+            AiProvider::OpenAi => &["auto", "gpt-4.1-mini", "gpt-4o-mini", "gpt-4.1-nano"],
+            AiProvider::DeepSeek => &["auto", "deepseek-chat", "deepseek-reasoner"],
+            AiProvider::Ollama => &[
+                "auto",
+                "qwen2.5:32b",
+                "qwen2.5:14b",
+                "gemma3:12b",
+                "qwen2.5:7b",
+                "gemma3:4b",
+                "qwen2.5:3b",
+            ],
+            AiProvider::CustomOpenAi => &["auto"],
+        }
+    }
+}
+
+/// Content focus style used by the AI viral moment finder prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ViralStylePreset {
+    #[default]
+    Auto,
+    Funny,
+    PodcastInsight,
+    DebateHook,
+    GamingHighlight,
+}
+
+impl ViralStylePreset {
+    pub const ALL: [ViralStylePreset; 5] = [
+        ViralStylePreset::Auto,
+        ViralStylePreset::Funny,
+        ViralStylePreset::PodcastInsight,
+        ViralStylePreset::DebateHook,
+        ViralStylePreset::GamingHighlight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViralStylePreset::Auto => "Otomatis",
+            ViralStylePreset::Funny => "Lucu / Kocak",
+            ViralStylePreset::PodcastInsight => "Podcast / Insight",
+            ViralStylePreset::DebateHook => "Debat / Hook",
+            ViralStylePreset::GamingHighlight => "Highlight Gaming",
+        }
+    }
+
+    pub fn prompt_instruction(self) -> &'static str {
+        match self {
+            ViralStylePreset::Auto => {
+                "Cari momen paling berpotensi viral secara umum: hook kuat di awal, emosi memuncak, plot twist, punchline, atau pernyataan paling menggugah untuk Reels/TikTok/Shorts."
+            }
+            ViralStylePreset::Funny => {
+                "Fokus pada momen lucu, kocak, salah tingkah, celetukan spontan, tawa pecah, atau punchline komedi yang bikin penonton ulang dan share."
+            }
+            ViralStylePreset::PodcastInsight => {
+                "Fokus pada insight daging, nasihat berharga, cerita inspiratif, pengakuan jujur, atau rangkuman padat bernilai tinggi."
+            }
+            ViralStylePreset::DebateHook => {
+                "Fokus pada argumen panas, opini kontroversial, adu argumen tajam, pertanyaan menohok, atau hook pembuka yang memancing komentar."
+            }
+            ViralStylePreset::GamingHighlight => {
+                "Fokus pada momen gaming intens: clutch, panik/jumpscare, rage lucu, comeback epik, fail tak terduga, atau reaksi streamer paling pecah."
+            }
+        }
+    }
+}
+
+/// Persistent BYOK AI configuration & viral clip finder preferences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AiSettings {
+    pub provider: AiProvider,
+    pub gemini_api_key: String,
+    pub gemini_model: String,
+    pub openrouter_api_key: String,
+    pub openrouter_model: String,
+    pub groq_api_key: String,
+    pub groq_model: String,
+    pub openai_api_key: String,
+    pub openai_model: String,
+    pub deepseek_api_key: String,
+    pub deepseek_model: String,
+    pub ollama_base_url: String,
+    pub ollama_model: String,
+    pub custom_base_url: String,
+    pub custom_api_key: String,
+    pub custom_model: String,
+    pub viral_style: ViralStylePreset,
+    pub viral_target_secs: u32,
+    pub viral_max_clips: usize,
+    pub use_heatmap_boost: bool,
+}
+
+impl Default for AiSettings {
+    fn default() -> Self {
+        Self {
+            provider: AiProvider::Gemini,
+            gemini_api_key: String::new(),
+            gemini_model: AiProvider::Gemini.default_model().to_string(),
+            openrouter_api_key: String::new(),
+            openrouter_model: AiProvider::OpenRouter.default_model().to_string(),
+            groq_api_key: String::new(),
+            groq_model: AiProvider::Groq.default_model().to_string(),
+            openai_api_key: String::new(),
+            openai_model: AiProvider::OpenAi.default_model().to_string(),
+            deepseek_api_key: String::new(),
+            deepseek_model: AiProvider::DeepSeek.default_model().to_string(),
+            ollama_base_url: AiProvider::Ollama.default_base_url().to_string(),
+            ollama_model: AiProvider::Ollama.default_model().to_string(),
+            custom_base_url: AiProvider::CustomOpenAi.default_base_url().to_string(),
+            custom_api_key: String::new(),
+            custom_model: AiProvider::CustomOpenAi.default_model().to_string(),
+            viral_style: ViralStylePreset::Auto,
+            viral_target_secs: 60,
+            viral_max_clips: 5,
+            use_heatmap_boost: true,
+        }
+    }
+}
+
+impl AiSettings {
+    pub fn api_key(&self, p: AiProvider) -> &str {
+        match p {
+            AiProvider::Gemini => &self.gemini_api_key,
+            AiProvider::OpenRouter => &self.openrouter_api_key,
+            AiProvider::Groq => &self.groq_api_key,
+            AiProvider::OpenAi => &self.openai_api_key,
+            AiProvider::DeepSeek => &self.deepseek_api_key,
+            AiProvider::Ollama => "",
+            AiProvider::CustomOpenAi => &self.custom_api_key,
+        }
+    }
+
+    pub fn api_key_mut(&mut self, p: AiProvider) -> Option<&mut String> {
+        match p {
+            AiProvider::Gemini => Some(&mut self.gemini_api_key),
+            AiProvider::OpenRouter => Some(&mut self.openrouter_api_key),
+            AiProvider::Groq => Some(&mut self.groq_api_key),
+            AiProvider::OpenAi => Some(&mut self.openai_api_key),
+            AiProvider::DeepSeek => Some(&mut self.deepseek_api_key),
+            AiProvider::Ollama => None,
+            AiProvider::CustomOpenAi => Some(&mut self.custom_api_key),
+        }
+    }
+
+    pub fn model(&self, p: AiProvider) -> &str {
+        match p {
+            AiProvider::Gemini => &self.gemini_model,
+            AiProvider::OpenRouter => &self.openrouter_model,
+            AiProvider::Groq => &self.groq_model,
+            AiProvider::OpenAi => &self.openai_model,
+            AiProvider::DeepSeek => &self.deepseek_model,
+            AiProvider::Ollama => &self.ollama_model,
+            AiProvider::CustomOpenAi => &self.custom_model,
+        }
+    }
+
+    pub fn model_mut(&mut self, p: AiProvider) -> &mut String {
+        match p {
+            AiProvider::Gemini => &mut self.gemini_model,
+            AiProvider::OpenRouter => &mut self.openrouter_model,
+            AiProvider::Groq => &mut self.groq_model,
+            AiProvider::OpenAi => &mut self.openai_model,
+            AiProvider::DeepSeek => &mut self.deepseek_model,
+            AiProvider::Ollama => &mut self.ollama_model,
+            AiProvider::CustomOpenAi => &mut self.custom_model,
+        }
+    }
+
+    pub fn is_auto_model_selected(&self, p: AiProvider) -> bool {
+        is_auto_model(self.model(p))
+    }
+
+    pub fn effective_model(&self, p: AiProvider) -> String {
+        let trimmed = self.model(p).trim();
+        if is_auto_model(trimmed) {
+            "auto".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn model_display_label(&self, p: AiProvider) -> String {
+        let trimmed = self.model(p).trim();
+        if is_auto_model(trimmed) {
+            "Otomatis (Terbaik & Hemat)".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn base_url_mut(&mut self, p: AiProvider) -> Option<&mut String> {
+        match p {
+            AiProvider::Ollama => Some(&mut self.ollama_base_url),
+            AiProvider::CustomOpenAi => Some(&mut self.custom_base_url),
+            _ => None,
+        }
+    }
+
+    pub fn effective_base_url(&self, p: AiProvider) -> String {
+        let raw = match p {
+            AiProvider::Ollama => self.ollama_base_url.as_str(),
+            AiProvider::CustomOpenAi => self.custom_base_url.as_str(),
+            _ => p.default_base_url(),
+        };
+        let cleaned = raw.trim().trim_end_matches('/');
+        if cleaned.is_empty() {
+            p.default_base_url().to_string()
+        } else {
+            cleaned.to_string()
+        }
+    }
+
+    pub fn is_provider_configured(&self, p: AiProvider) -> bool {
+        match p {
+            AiProvider::Ollama | AiProvider::CustomOpenAi => !self.effective_base_url(p).is_empty(),
+            AiProvider::Gemini
+            | AiProvider::OpenRouter
+            | AiProvider::Groq
+            | AiProvider::OpenAi
+            | AiProvider::DeepSeek => !self.api_key(p).trim().is_empty(),
+        }
+    }
+
+    pub fn is_active_ready(&self) -> bool {
+        self.is_provider_configured(self.provider)
+    }
+}
+
 /// Persistent user configuration saved as JSON in the local AppData config directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -429,6 +806,7 @@ pub struct AppConfig {
     pub custom_whisper_model: Option<PathBuf>,
     pub whisper_model: WhisperModelPreset,
     pub auto_position_viral: bool,
+    pub ai: AiSettings,
 }
 
 impl Default for AppConfig {
@@ -454,6 +832,7 @@ impl Default for AppConfig {
             custom_whisper_model: None,
             whisper_model: WhisperModelPreset::LargeV3Turbo,
             auto_position_viral: true,
+            ai: AiSettings::default(),
         }
     }
 }
@@ -619,5 +998,43 @@ mod tests {
         cfg.set_single_ratio(AspectRatioMode::VerticalCrop);
         assert_eq!(cfg.effective_ratios(), vec![AspectRatioMode::VerticalCrop]);
         assert_eq!(cfg.aspect_ratio, AspectRatioMode::VerticalCrop);
+    }
+
+    #[test]
+    fn test_ai_settings_defaults_and_readiness() {
+        let legacy_json = r#"{"precise_cut": false, "auto_position_viral": true}"#;
+        let mut cfg: AppConfig = serde_json::from_str(legacy_json).expect("legacy config loads");
+        assert!(!cfg.precise_cut);
+        assert_eq!(cfg.ai.provider, AiProvider::Gemini);
+        assert_eq!(cfg.ai.effective_model(AiProvider::Gemini), "auto");
+        assert!(cfg.ai.is_auto_model_selected(AiProvider::Gemini));
+        assert_eq!(
+            cfg.ai.model_display_label(AiProvider::Gemini),
+            "Otomatis (Terbaik & Hemat)"
+        );
+        assert_eq!(cfg.ai.viral_target_secs, 60);
+        assert_eq!(cfg.ai.viral_max_clips, 5);
+        assert!(cfg.ai.use_heatmap_boost);
+        assert!(!cfg.ai.is_active_ready());
+
+        cfg.ai.gemini_api_key = "AIza-test-key".to_string();
+        assert!(cfg.ai.is_active_ready());
+
+        cfg.ai.provider = AiProvider::Ollama;
+        assert!(cfg.ai.is_active_ready());
+        assert_eq!(cfg.ai.effective_model(AiProvider::Ollama), "auto");
+
+        cfg.ai.provider = AiProvider::CustomOpenAi;
+        assert!(cfg.ai.is_active_ready());
+        cfg.ai.custom_model = "local-model".to_string();
+        assert!(!cfg.ai.is_auto_model_selected(AiProvider::CustomOpenAi));
+        assert_eq!(
+            cfg.ai.model_display_label(AiProvider::CustomOpenAi),
+            "local-model"
+        );
+
+        // Switching back preserves Gemini key
+        cfg.ai.provider = AiProvider::Gemini;
+        assert_eq!(cfg.ai.api_key(AiProvider::Gemini), "AIza-test-key");
     }
 }

@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai_viral;
 mod captions;
 mod config;
 mod fast_dl;
 mod gaming;
+mod local_ai;
 mod local_video;
 mod podcast;
 mod preview_player;

@@ -1,8 +1,17 @@
+use crate::ai_viral::{
+    discover_provider_models, run_ai_viral_finder, test_ai_connection, AiConnectionTestResult,
+    AiViralClip, AiViralResult,
+};
 use crate::config::{
-    AppConfig, AspectRatioMode, BrowserCookieSource, QualityPreset, SubtitleLang, SubtitleMode,
-    VideoEncoderPreference, WebcamCorner, WhisperModelPreset,
+    AiProvider, AppConfig, AspectRatioMode, BrowserCookieSource, QualityPreset, SubtitleLang,
+    SubtitleMode, VideoEncoderPreference, ViralStylePreset, WebcamCorner, WhisperModelPreset,
 };
 use crate::gaming::{detect_webcam_uv_in_rgba, detect_webcam_uv_in_storyboard_sheet};
+use crate::local_ai::{
+    check_ollama_status, curated_models_for_hardware, delete_ollama_model, detect_hardware_profile,
+    install_ollama_and_pull_model, lookup_model_size_gb, shutdown_managed_ollama,
+    HardwareProfile, LocalAiSetupProgress, OllamaStatus,
+};
 use crate::local_video::probe_local_video;
 use crate::podcast::{classify_rgba_region_layout, ShotLayout};
 use crate::preview_player::{
@@ -51,6 +60,46 @@ enum ActiveTab {
     Queue,
     Results,
     Logs,
+    Faq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FaqCategory {
+    #[default]
+    All,
+    Specs,
+    AiModels,
+    RenderCaption,
+    Troubleshooting,
+}
+
+impl FaqCategory {
+    const ALL: [FaqCategory; 5] = [
+        FaqCategory::All,
+        FaqCategory::Specs,
+        FaqCategory::AiModels,
+        FaqCategory::RenderCaption,
+        FaqCategory::Troubleshooting,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FaqCategory::All => "Semua Panduan",
+            FaqCategory::Specs => "Spesifikasi PC",
+            FaqCategory::AiModels => "Rekomendasi AI",
+            FaqCategory::RenderCaption => "Render & Caption",
+            FaqCategory::Troubleshooting => "Kendala Umum",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsTab {
+    #[default]
+    Tools,
+    AiViral,
+    RenderCaption,
+    General,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +202,26 @@ enum BgMsg {
     FfmpegFinished(Result<PathBuf, String>),
     WhisperProgress(ToolInstallProgress),
     WhisperFinished(Result<(PathBuf, PathBuf), String>),
+    AiViralProgress(String),
+    AiViralFinished(Result<AiViralResult, String>),
+    AiConnectionTested(Result<AiConnectionTestResult, String>),
+    AiModelsDiscovered {
+        provider: AiProvider,
+        result: Result<Vec<String>, String>,
+    },
+    LocalAiProbed {
+        hardware: HardwareProfile,
+        ollama: OllamaStatus,
+    },
+    OllamaSetupProgress(LocalAiSetupProgress),
+    OllamaSetupFinished {
+        model: String,
+        result: Result<OllamaStatus, String>,
+    },
+    OllamaModelDeleted {
+        model: String,
+        result: Result<OllamaStatus, String>,
+    },
 }
 
 pub struct ClipperApp {
@@ -212,7 +281,7 @@ pub struct ClipperApp {
     results_feedback: Option<(bool, String)>,
 
     show_settings: bool,
-    show_help: bool,
+    faq_category: FaqCategory,
     show_ratio_preview_modal: bool,
     podcast_preview_focus: u8,
     installing_deno: bool,
@@ -231,6 +300,29 @@ pub struct ClipperApp {
     whisper_install_status: String,
     whisper_install_percent: Option<f32>,
     whisper_install_error: Option<String>,
+    settings_tab: SettingsTab,
+    show_ai_api_key: bool,
+    testing_ai_conn: bool,
+    discovering_ai_models: bool,
+    ai_conn_feedback: Option<(bool, String)>,
+    discovered_ai_models: HashMap<AiProvider, Vec<String>>,
+    last_resolved_ai_model: HashMap<AiProvider, String>,
+    analyzing_ai_viral: bool,
+    ai_viral_status: String,
+    ai_viral_error: Option<String>,
+    ai_viral_result: Option<AiViralResult>,
+    ai_viral_cancel_tx: Option<oneshot::Sender<()>>,
+    show_transcript_modal: bool,
+    local_hardware: Option<HardwareProfile>,
+    ollama_status: OllamaStatus,
+    probing_local_ai: bool,
+    selected_ollama_install_model: String,
+    installing_ollama: bool,
+    ollama_setup_status: String,
+    ollama_setup_percent: Option<f32>,
+    ollama_setup_error: Option<String>,
+    ollama_setup_cancel_tx: Option<oneshot::Sender<()>>,
+    deleting_ollama_model: Option<String>,
 }
 
 impl ClipperApp {
@@ -293,7 +385,7 @@ impl ClipperApp {
             pending_delete_file: None,
             results_feedback: None,
             show_settings: false,
-            show_help: false,
+            faq_category: FaqCategory::All,
             show_ratio_preview_modal: false,
             podcast_preview_focus: 0,
             installing_deno: false,
@@ -312,6 +404,29 @@ impl ClipperApp {
             whisper_install_status: String::new(),
             whisper_install_percent: None,
             whisper_install_error: None,
+            settings_tab: SettingsTab::Tools,
+            show_ai_api_key: false,
+            testing_ai_conn: false,
+            discovering_ai_models: false,
+            ai_conn_feedback: None,
+            discovered_ai_models: HashMap::new(),
+            last_resolved_ai_model: HashMap::new(),
+            analyzing_ai_viral: false,
+            ai_viral_status: String::new(),
+            ai_viral_error: None,
+            ai_viral_result: None,
+            ai_viral_cancel_tx: None,
+            show_transcript_modal: false,
+            local_hardware: None,
+            ollama_status: OllamaStatus::default(),
+            probing_local_ai: false,
+            selected_ollama_install_model: String::new(),
+            installing_ollama: false,
+            ollama_setup_status: String::new(),
+            ollama_setup_percent: None,
+            ollama_setup_error: None,
+            ollama_setup_cancel_tx: None,
+            deleting_ollama_model: None,
         };
         app.refresh_results_cache();
         app.start_probe_gpu_encoders(&cc.egui_ctx);
@@ -350,6 +465,11 @@ impl ClipperApp {
         local_thumb: Option<(Vec<u8>, [usize; 2])>,
     ) {
         self.stop_preview_playback();
+        self.cancel_ai_viral_analysis();
+        self.ai_viral_result = None;
+        self.ai_viral_error = None;
+        self.ai_viral_status.clear();
+        self.show_transcript_modal = false;
         self.show_expanded_preview_modal = false;
         self.fetch_error = None;
         self.download_status = DownloadStatus::Idle;
@@ -814,6 +934,172 @@ impl ClipperApp {
                         }
                     }
                 }
+                BgMsg::AiViralProgress(status) => {
+                    self.ai_viral_status = status;
+                }
+                BgMsg::AiViralFinished(res) => {
+                    self.analyzing_ai_viral = false;
+                    self.ai_viral_cancel_tx = None;
+                    match res {
+                        Ok(result) => {
+                            self.ai_viral_error = None;
+                            self.ai_viral_status.clear();
+                            self.last_resolved_ai_model
+                                .insert(self.config.ai.provider, result.model_name.clone());
+                            self.ai_viral_result = Some(result);
+                        }
+                        Err(err) => {
+                            self.ai_viral_status.clear();
+                            if !err.contains("dibatalkan") {
+                                self.ai_viral_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BgMsg::AiConnectionTested(res) => {
+                    self.testing_ai_conn = false;
+                    match res {
+                        Ok(info) => {
+                            let p = self.config.ai.provider;
+                            if !info.resolved_model.is_empty() {
+                                self.last_resolved_ai_model
+                                    .insert(p, info.resolved_model.clone());
+                            }
+                            if !info.discovered_models.is_empty() {
+                                self.discovered_ai_models
+                                    .insert(p, info.discovered_models.clone());
+                            }
+                            if info.auto_healed_to_auto {
+                                *self.config.ai.model_mut(p) = "auto".to_string();
+                                self.config.save();
+                            }
+                            self.ai_conn_feedback = Some((true, info.message));
+                        }
+                        Err(err) => {
+                            self.ai_conn_feedback = Some((false, err));
+                        }
+                    }
+                }
+                BgMsg::AiModelsDiscovered { provider, result } => {
+                    self.discovering_ai_models = false;
+                    match result {
+                        Ok(models) => {
+                            if let Some(best) = models.first() {
+                                self.last_resolved_ai_model.insert(provider, best.clone());
+                                self.ai_conn_feedback = Some((
+                                    true,
+                                    format!(
+                                        "Ditemukan {} model {} (rekomendasi terbaik & hemat: {best})",
+                                        models.len(),
+                                        provider.label()
+                                    ),
+                                ));
+                            }
+                            self.discovered_ai_models.insert(provider, models);
+                        }
+                        Err(err) => {
+                            self.ai_conn_feedback = Some((false, err));
+                        }
+                    }
+                }
+                BgMsg::LocalAiProbed { hardware, ollama } => {
+                    self.probing_local_ai = false;
+                    if self.selected_ollama_install_model.trim().is_empty() {
+                        self.selected_ollama_install_model =
+                            hardware.primary_model_id().to_string();
+                    }
+                    if !ollama.installed_models.is_empty() {
+                        let names: Vec<String> = ollama
+                            .installed_models
+                            .iter()
+                            .map(|m| m.name.clone())
+                            .collect();
+                        if let Some(first) = names.first() {
+                            self.last_resolved_ai_model
+                                .entry(AiProvider::Ollama)
+                                .or_insert_with(|| first.clone());
+                        }
+                        self.discovered_ai_models
+                            .insert(AiProvider::Ollama, names);
+                    }
+                    self.local_hardware = Some(hardware);
+                    self.ollama_status = ollama;
+                }
+                BgMsg::OllamaSetupProgress(prog) => {
+                    self.ollama_setup_status = prog.status;
+                    if prog.percent.is_some() {
+                        self.ollama_setup_percent = prog.percent;
+                    }
+                }
+                BgMsg::OllamaSetupFinished { model, result } => {
+                    self.installing_ollama = false;
+                    self.ollama_setup_cancel_tx = None;
+                    match result {
+                        Ok(status) => {
+                            self.ollama_setup_error = None;
+                            self.ollama_setup_percent = Some(100.0);
+                            self.ollama_setup_status =
+                                format!("✓ Ollama & model {model} siap digunakan!");
+                            self.ollama_status = status.clone();
+                            let names: Vec<String> = status
+                                .installed_models
+                                .iter()
+                                .map(|m| m.name.clone())
+                                .collect();
+                            if !names.is_empty() {
+                                self.discovered_ai_models
+                                    .insert(AiProvider::Ollama, names);
+                            }
+                            *self.config.ai.model_mut(AiProvider::Ollama) = model.clone();
+                            self.last_resolved_ai_model
+                                .insert(AiProvider::Ollama, model.clone());
+                            self.config.save();
+                            self.ai_conn_feedback = Some((
+                                true,
+                                format!("Ollama siap dengan model {model} (100% offline)"),
+                            ));
+                        }
+                        Err(err) => {
+                            self.ollama_setup_percent = None;
+                            if err.contains("dibatalkan") {
+                                self.ollama_setup_status = "Proses instalasi dibatalkan.".to_string();
+                                self.ollama_setup_error = None;
+                            } else {
+                                self.ollama_setup_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BgMsg::OllamaModelDeleted { model, result } => {
+                    self.deleting_ollama_model = None;
+                    match result {
+                        Ok(status) => {
+                            self.ollama_setup_error = None;
+                            self.ollama_status = status.clone();
+                            let names: Vec<String> = status
+                                .installed_models
+                                .iter()
+                                .map(|m| m.name.clone())
+                                .collect();
+                            self.discovered_ai_models
+                                .insert(AiProvider::Ollama, names);
+                            if self
+                                .config
+                                .ai
+                                .model(AiProvider::Ollama)
+                                .eq_ignore_ascii_case(&model)
+                            {
+                                *self.config.ai.model_mut(AiProvider::Ollama) = "auto".to_string();
+                                self.config.save();
+                            }
+                            self.ai_conn_feedback =
+                                Some((true, format!("Model lokal {model} berhasil dihapus.")));
+                        }
+                        Err(err) => {
+                            self.ollama_setup_error = Some(err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -823,6 +1109,11 @@ impl ClipperApp {
             return;
         }
         self.stop_preview_playback();
+        self.cancel_ai_viral_analysis();
+        self.ai_viral_result = None;
+        self.ai_viral_error = None;
+        self.ai_viral_status.clear();
+        self.show_transcript_modal = false;
         self.show_expanded_preview_modal = false;
         self.url_input.clear();
         self.fetch_error = None;
@@ -1433,24 +1724,270 @@ impl ClipperApp {
         rec: &ViralRecommendation,
         auto_play: bool,
     ) {
+        self.apply_viral_recommendation_to_active_clip_range(
+            ctx,
+            rec.start_sec,
+            rec.end_sec,
+            format!("Momen #{} (Most Replayed)", rec.rank),
+            auto_play,
+        );
+    }
+
+    fn apply_viral_recommendation_to_active_clip_range(
+        &mut self,
+        ctx: &egui::Context,
+        start_sec: f64,
+        end_sec: f64,
+        auto_label: String,
+        auto_play: bool,
+    ) {
         if self.clips.is_empty() {
             return;
         }
         self.stop_preview_playback();
         let idx = self.selected_clip_idx.min(self.clips.len() - 1);
-        self.clips[idx].start_sec = rec.start_sec;
-        self.clips[idx].end_sec = rec.end_sec;
+        self.clips[idx].start_sec = start_sec;
+        self.clips[idx].end_sec = end_sec;
         if self.clips[idx].label.starts_with("Part ")
             || self.clips[idx].label.starts_with("Momen ")
+            || self.clips[idx].label.starts_with("AI ")
         {
-            self.clips[idx].label = format!("Momen #{} (Most Replayed)", rec.rank);
+            self.clips[idx].label = auto_label;
         }
         self.sync_inputs_from_selected_clip();
         self.time_input_error = None;
-        self.set_scrub_preview(ctx, ScrubHandle::Start, rec.start_sec);
+        self.set_scrub_preview(ctx, ScrubHandle::Start, start_sec);
         if auto_play {
-            self.start_preview_playback(ctx, Some(rec.start_sec));
+            self.start_preview_playback(ctx, Some(start_sec));
         }
+    }
+
+    fn open_settings_at(&mut self, tab: SettingsTab) {
+        self.settings_tab = tab;
+        self.show_settings = true;
+    }
+
+    fn start_probe_local_ai(&mut self, ctx: &egui::Context, force_hw_refresh: bool) {
+        if self.probing_local_ai {
+            return;
+        }
+        self.probing_local_ai = true;
+        let base_url = self.config.ai.effective_base_url(AiProvider::Ollama);
+        let bg_tx = self.bg_tx.clone();
+        let ctx_done = ctx.clone();
+
+        self.rt.spawn(async move {
+            let hardware = tokio::task::spawn_blocking(move || {
+                detect_hardware_profile(force_hw_refresh)
+            })
+            .await
+            .unwrap_or_else(|_| detect_hardware_profile(false));
+            let ollama = check_ollama_status(&base_url).await;
+            let _ = bg_tx.send(BgMsg::LocalAiProbed { hardware, ollama });
+            ctx_done.request_repaint();
+        });
+    }
+
+    fn start_ollama_setup_and_pull(&mut self, ctx: &egui::Context, model: String) {
+        if self.installing_ollama || model.trim().is_empty() {
+            return;
+        }
+        self.cancel_ollama_setup();
+        self.installing_ollama = true;
+        self.ollama_setup_error = None;
+        self.ollama_setup_percent = Some(0.0);
+        self.ollama_setup_status = format!("Menyiapkan Ollama & model {model}...");
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.ollama_setup_cancel_tx = Some(cancel_tx);
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<LocalAiSetupProgress>();
+        let bg_tx_prog = self.bg_tx.clone();
+        let ctx_prog = ctx.clone();
+        self.rt.spawn(async move {
+            let mut last_repaint = Instant::now() - REPAINT_THROTTLE;
+            while let Some(prog) = prog_rx.recv().await {
+                let no_pct = prog.percent.is_none();
+                let _ = bg_tx_prog.send(BgMsg::OllamaSetupProgress(prog));
+                if no_pct || last_repaint.elapsed() >= REPAINT_THROTTLE {
+                    ctx_prog.request_repaint();
+                    last_repaint = Instant::now();
+                }
+            }
+        });
+
+        let base_url = self.config.ai.effective_base_url(AiProvider::Ollama);
+        let bg_tx = self.bg_tx.clone();
+        let ctx_done = ctx.clone();
+        let model_clone = model.clone();
+
+        self.rt.spawn(async move {
+            let res =
+                install_ollama_and_pull_model(base_url, model_clone.clone(), prog_tx, cancel_rx)
+                    .await;
+            let _ = bg_tx.send(BgMsg::OllamaSetupFinished {
+                model: model_clone,
+                result: res,
+            });
+            ctx_done.request_repaint();
+        });
+    }
+
+    fn cancel_ollama_setup(&mut self) {
+        if let Some(tx) = self.ollama_setup_cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+
+    fn start_delete_ollama_model(&mut self, ctx: &egui::Context, model: String) {
+        if self.deleting_ollama_model.is_some() || self.installing_ollama {
+            return;
+        }
+        self.deleting_ollama_model = Some(model.clone());
+        self.ollama_setup_error = None;
+        let base_url = self.config.ai.effective_base_url(AiProvider::Ollama);
+        let bg_tx = self.bg_tx.clone();
+        let ctx_done = ctx.clone();
+
+        self.rt.spawn(async move {
+            let res = delete_ollama_model(&base_url, &model).await;
+            let _ = bg_tx.send(BgMsg::OllamaModelDeleted { model, result: res });
+            ctx_done.request_repaint();
+        });
+    }
+
+    fn cancel_ai_viral_analysis(&mut self) {
+        if let Some(tx) = self.ai_viral_cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        self.analyzing_ai_viral = false;
+    }
+
+    fn start_test_ai_connection(&mut self, ctx: &egui::Context) {
+        if self.testing_ai_conn {
+            return;
+        }
+        self.testing_ai_conn = true;
+        self.ai_conn_feedback = None;
+        let ai_cfg = self.config.ai.clone();
+        let bg_tx = self.bg_tx.clone();
+        let ctx_done = ctx.clone();
+        self.rt.spawn(async move {
+            let res = test_ai_connection(&ai_cfg).await;
+            let _ = bg_tx.send(BgMsg::AiConnectionTested(res));
+            ctx_done.request_repaint();
+        });
+    }
+
+    fn start_discover_ai_models(&mut self, ctx: &egui::Context) {
+        if self.discovering_ai_models {
+            return;
+        }
+        self.discovering_ai_models = true;
+        self.ai_conn_feedback = None;
+        let ai_cfg = self.config.ai.clone();
+        let provider = ai_cfg.provider;
+        let bg_tx = self.bg_tx.clone();
+        let ctx_done = ctx.clone();
+        self.rt.spawn(async move {
+            let res = discover_provider_models(&ai_cfg, true).await;
+            let _ = bg_tx.send(BgMsg::AiModelsDiscovered {
+                provider,
+                result: res,
+            });
+            ctx_done.request_repaint();
+        });
+    }
+
+    fn start_ai_viral_analysis(&mut self, ctx: &egui::Context) {
+        let Some(video) = self.video.as_ref().map(|v| (**v).clone()) else {
+            return;
+        };
+        if !self.config.ai.is_active_ready() {
+            self.open_settings_at(SettingsTab::AiViral);
+            return;
+        }
+
+        self.cancel_ai_viral_analysis();
+        self.analyzing_ai_viral = true;
+        self.ai_viral_error = None;
+        self.ai_viral_status = "Menyiapkan transkrip video...".to_string();
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        self.ai_viral_cancel_tx = Some(cancel_tx);
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<String>();
+        let bg_tx_prog = self.bg_tx.clone();
+        let ctx_prog = ctx.clone();
+        self.rt.spawn(async move {
+            while let Some(msg) = prog_rx.recv().await {
+                let _ = bg_tx_prog.send(BgMsg::AiViralProgress(msg));
+                ctx_prog.request_repaint();
+            }
+        });
+
+        let preferred_lang = self.config.subtitle_lang;
+        let tools = self.tools.clone();
+        let enable_ejs = self.config.enable_ejs_remote;
+        let cookies = self.config.browser_cookies;
+        let ai_cfg = self.config.ai.clone();
+        let bg_tx = self.bg_tx.clone();
+        let ctx_done = ctx.clone();
+
+        self.rt.spawn(async move {
+            let res = run_ai_viral_finder(
+                video,
+                preferred_lang,
+                tools,
+                enable_ejs,
+                cookies,
+                ai_cfg,
+                prog_tx,
+                cancel_rx,
+            )
+            .await;
+            let _ = bg_tx.send(BgMsg::AiViralFinished(res));
+            ctx_done.request_repaint();
+        });
+    }
+
+    fn apply_ai_viral_clip_to_active(
+        &mut self,
+        ctx: &egui::Context,
+        clip: &AiViralClip,
+        auto_play: bool,
+    ) {
+        let short_title = sanitize_clip_label(&clip.title);
+        self.apply_viral_recommendation_to_active_clip_range(
+            ctx,
+            clip.start_sec,
+            clip.end_sec,
+            short_title,
+            auto_play,
+        );
+    }
+
+    fn apply_all_ai_viral_clips(&mut self, ctx: &egui::Context) {
+        let Some(clips_src) = self.ai_viral_result.as_ref().map(|r| r.clips.clone()) else {
+            return;
+        };
+        if clips_src.is_empty() {
+            return;
+        }
+        self.stop_preview_playback();
+        self.clips = clips_src
+            .iter()
+            .map(|c| ClipPart {
+                label: sanitize_clip_label(&c.title),
+                start_sec: c.start_sec,
+                end_sec: c.end_sec,
+            })
+            .collect();
+        self.selected_clip_idx = 0;
+        self.sync_inputs_from_selected_clip();
+        self.time_input_error = None;
+        let first_start = self.clips[0].start_sec;
+        self.set_scrub_preview(ctx, ScrubHandle::Start, first_start);
     }
 
     fn apply_all_chapters_as_parts(&mut self) {
@@ -1729,6 +2266,25 @@ impl ClipperApp {
                             self.active_tab = ActiveTab::Logs;
                         }
                     });
+
+                    ui.add_space(4.0);
+                    if nav_rail_item(
+                        ui,
+                        &self.assets.nav_help,
+                        "FAQ",
+                        self.active_tab == ActiveTab::Faq,
+                        false,
+                        pal,
+                    )
+                    .on_hover_text("Panduan Spesifikasi PC, Rekomendasi Model AI & Tips Performa Terbaik")
+                    .clicked()
+                    {
+                        self.stop_preview_playback();
+                        self.active_tab = ActiveTab::Faq;
+                        if self.local_hardware.is_none() && !self.probing_local_ai {
+                            self.start_probe_local_ai(ctx, false);
+                        }
+                    }
                 });
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
@@ -1740,28 +2296,15 @@ impl ClipperApp {
                     if nav_rail_item(
                         ui,
                         &self.assets.nav_settings,
-                        "Alat",
+                        "Setelan",
                         self.show_settings,
                         has_warning,
                         pal,
                     )
+                    .on_hover_text("Pengaturan Alat, AI & Preferensi")
                     .clicked()
                     {
                         self.show_settings = true;
-                    }
-
-                    ui.add_space(4.0);
-                    if nav_rail_item(
-                        ui,
-                        &self.assets.nav_help,
-                        "Bantuan",
-                        self.show_help,
-                        false,
-                        pal,
-                    )
-                    .clicked()
-                    {
-                        self.show_help = true;
                     }
                 });
             });
@@ -1800,6 +2343,7 @@ impl ClipperApp {
                         }
 
                         // Compact Loka-style tool status pill
+                        let mut open_tools_settings = false;
                         pill_frame(pal).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -1808,7 +2352,7 @@ impl ClipperApp {
                                     "yt-dlp",
                                     &self.tools.ytdlp,
                                     self.tools.ytdlp_outdated.then_some("versi lama"),
-                                    &mut self.show_settings,
+                                    &mut open_tools_settings,
                                     pal,
                                 );
                                 tool_dot_label(
@@ -1816,7 +2360,7 @@ impl ClipperApp {
                                     "ffmpeg",
                                     &self.tools.ffmpeg,
                                     self.tools.ffmpeg_known_bug.then_some("bug 8.1"),
-                                    &mut self.show_settings,
+                                    &mut open_tools_settings,
                                     pal,
                                 );
                                 tool_dot_label(
@@ -1824,7 +2368,7 @@ impl ClipperApp {
                                     "deno",
                                     &self.tools.deno,
                                     None,
-                                    &mut self.show_settings,
+                                    &mut open_tools_settings,
                                     pal,
                                 );
 
@@ -1843,7 +2387,7 @@ impl ClipperApp {
                                 };
                                 let gpu_tip = if active_enc.is_gpu() {
                                     format!(
-                                        "Akselerasi GPU aktif: {} (klik untuk ubah di Pengaturan Alat)",
+                                        "Akselerasi GPU aktif: {} (klik untuk ubah di Pengaturan)",
                                         active_enc.display_label()
                                     )
                                 } else if self.available_gpu_encoders.is_empty() {
@@ -1887,10 +2431,13 @@ impl ClipperApp {
                                     .inner
                                     .on_hover_text(gpu_tip);
                                 if gpu_resp.clicked() {
-                                    self.show_settings = true;
+                                    self.open_settings_at(SettingsTab::RenderCaption);
                                 }
                             });
                         });
+                        if open_tools_settings {
+                            self.open_settings_at(SettingsTab::Tools);
+                        }
                     });
                 });
             });
@@ -2291,7 +2838,7 @@ impl ClipperApp {
             self.start_probe_gpu_encoders(ctx);
         }
         if trigger_open_settings {
-            self.show_settings = true;
+            self.open_settings_at(SettingsTab::Tools);
         }
     }
 
@@ -3952,6 +4499,8 @@ impl ClipperApp {
                     });
             }
 
+            self.render_ai_viral_section(ui, ctx, pal, total_dur, downloading, can_play);
+
             ui.add_space(10.0);
 
             // Responsive multi-column clip cards grid
@@ -4570,7 +5119,7 @@ impl ClipperApp {
                         } else if err_text.contains("Cookies Browser") {
                             ui.add_space(6.0);
                             if ui.add(lime_button("Buka Pengaturan Cookies")).clicked() {
-                                self.show_settings = true;
+                                self.open_settings_at(SettingsTab::General);
                             }
                         }
                     });
@@ -5145,10 +5694,12 @@ impl ClipperApp {
         }
 
         let mut open = self.show_settings;
+        let mut close_clicked = false;
         let screen = ctx.screen_rect();
-        let max_w = (screen.width() - 48.0).clamp(460.0, 600.0);
-        let max_h = (screen.height() - 72.0).clamp(360.0, 560.0);
-        egui::Window::new("Pengaturan Alat (yt-dlp, ffmpeg, deno)")
+        let max_w = (screen.width() - 56.0).clamp(580.0, 820.0);
+        let max_h = (screen.height() - 68.0).clamp(440.0, 620.0);
+
+        egui::Window::new("Pengaturan Clipper")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -5157,520 +5708,2240 @@ impl ClipperApp {
             .constrain(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                let mut changed = false;
-                ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                let mut config_changed = false;
+                let mut tools_reprobe_needed = false;
+                let wide_layout = max_w >= 660.0;
+                let scroll_h = if wide_layout {
+                    (max_h - 62.0).max(240.0)
+                } else {
+                    (max_h - 106.0).max(220.0)
+                };
+
+                if wide_layout {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(168.0, scroll_h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                self.render_settings_nav_rail(ui, pal, false);
+                            },
+                        );
+
+                        ui.vertical(|ui| {
+                            ScrollArea::vertical()
+                                .id_salt("settings_content_scroll")
+                                .max_height(scroll_h)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    self.render_active_settings_tab(
+                                        ui,
+                                        ctx,
+                                        pal,
+                                        &mut config_changed,
+                                        &mut tools_reprobe_needed,
+                                    );
+                                });
+                        });
+                    });
+                } else {
+                    self.render_settings_nav_rail(ui, pal, true);
+                    ui.add_space(8.0);
+                    ScrollArea::vertical()
+                        .id_salt("settings_content_scroll")
+                        .max_height(scroll_h)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_active_settings_tab(
+                                ui,
+                                ctx,
+                                pal,
+                                &mut config_changed,
+                                &mut tools_reprobe_needed,
+                            );
+                        });
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Clipper mendeteksi yt-dlp, ffmpeg, dan deno secara otomatis dari folder lokal maupun PATH sistem.")
-                            .size(12.5)
-                            .color(pal.muted),
+                        RichText::new("Perubahan tersimpan otomatis")
+                            .size(11.5)
+                            .color(pal.micro),
                     );
-                    ui.add_space(10.0);
-
-                    changed |= render_tool_row(
-                        ui,
-                        "yt-dlp",
-                        &self.assets.tool_ytdlp,
-                        &self.tools.ytdlp,
-                        self.tools.ytdlp_outdated.then_some("versi lama"),
-                        &mut self.config.custom_ytdlp,
-                        pal,
-                    );
-                    ui.add_space(6.0);
-                    changed |= render_tool_row(
-                        ui,
-                        "ffmpeg",
-                        &self.assets.tool_ffmpeg,
-                        &self.tools.ffmpeg,
-                        self.tools.ffmpeg_known_bug.then_some("bug 8.1"),
-                        &mut self.config.custom_ffmpeg,
-                        pal,
-                    );
-                    ui.add_space(6.0);
-                    changed |= render_tool_row(
-                        ui,
-                        "deno",
-                        &self.assets.tool_deno,
-                        &self.tools.deno,
-                        None,
-                        &mut self.config.custom_deno,
-                        pal,
-                    );
-
-                    ui.add_space(10.0);
-                    egui::Frame::new()
-                        .fill(pal.input_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.control_border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Akselerasi GPU (Render Video)")
-                                            .size(13.0)
-                                            .strong()
-                                            .color(pal.text),
-                                    );
-                                    if self.probing_gpu {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            ui.label(
-                                                RichText::new("Mendeteksi encoder GPU...")
-                                                    .size(11.5)
-                                                    .color(pal.muted),
-                                            );
-                                        });
-                                    } else if !self.available_gpu_encoders.is_empty() {
-                                        let list = self
-                                            .available_gpu_encoders
-                                            .iter()
-                                            .map(|e| e.display_label())
-                                            .collect::<Vec<_>>()
-                                            .join(", ");
-                                        ui.label(
-                                            RichText::new(format!("✓ GPU Siap: {list}"))
-                                                .size(11.5)
-                                                .color(STATUS_GREEN),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(
-                                                "○ Tidak ada encoder GPU terdeteksi — menggunakan CPU (libx264)",
-                                            )
-                                            .size(11.5)
-                                            .color(pal.muted),
-                                        );
-                                    }
-                                });
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("encoder_combo")
-                                        .selected_text(
-                                            RichText::new(self.config.video_encoder.label())
-                                                .size(12.0)
-                                                .strong(),
-                                        )
-                                        .width(190.0)
-                                        .show_ui(ui, |ui| {
-                                            for pref in VideoEncoderPreference::ALL {
-                                                let available = match pref {
-                                                    VideoEncoderPreference::Auto
-                                                    | VideoEncoderPreference::Cpu => true,
-                                                    VideoEncoderPreference::Nvenc => self
-                                                        .available_gpu_encoders
-                                                        .contains(&GpuEncoder::Nvenc),
-                                                    VideoEncoderPreference::Amf => self
-                                                        .available_gpu_encoders
-                                                        .contains(&GpuEncoder::Amf),
-                                                    VideoEncoderPreference::Qsv => self
-                                                        .available_gpu_encoders
-                                                        .contains(&GpuEncoder::Qsv),
-                                                };
-                                                let item_text = if available {
-                                                    pref.label().to_string()
-                                                } else {
-                                                    format!("{} — tidak terdeteksi", pref.label())
-                                                };
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.config.video_encoder,
-                                                        pref,
-                                                        item_text,
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(
-                                    "Saat Potong Presisi atau Rasio 9:16 aktif, GPU mengambil alih encode video agar CPU lebih ringan. Jika GPU gagal, Clipper otomatis beralih ke CPU.",
-                                )
-                                .size(11.5)
-                                .color(pal.micro),
-                            );
-                        });
-
-                    ui.add_space(10.0);
-                    egui::Frame::new()
-                        .fill(pal.input_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.control_border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("Cookies Browser & Opsi Simpan")
-                                            .size(13.0)
-                                            .strong()
-                                            .color(pal.text),
-                                    );
-                                    ui.label(
-                                        RichText::new(
-                                            "Atasi error anti-bot / 18+ / member YouTube (tutup browser bila muncul error lock).",
-                                        )
-                                        .size(11.5)
-                                        .color(pal.micro),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    egui::ComboBox::from_id_salt("cookies_combo")
-                                        .selected_text(
-                                            RichText::new(self.config.browser_cookies.label())
-                                                .size(12.0)
-                                                .strong(),
-                                        )
-                                        .width(155.0)
-                                        .show_ui(ui, |ui| {
-                                            for src in BrowserCookieSource::ALL {
-                                                if ui
-                                                    .selectable_value(
-                                                        &mut self.config.browser_cookies,
-                                                        src,
-                                                        src.label(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                });
-                            });
-                            ui.add_space(6.0);
-                            if ui
-                                .checkbox(
-                                    &mut self.config.subfolder_per_video,
-                                    "Simpan hasil ke subfolder otomatis per judul video",
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut self.config.notify_sound,
-                                    "Putar suara notifikasi saat unduhan selesai",
-                                )
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                        });
-
-                    ui.add_space(10.0);
-                    egui::Frame::new()
-                        .fill(pal.input_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.control_border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("AI Auto Caption (Gaya CapCut / Whisper.cpp)")
-                                            .size(13.0)
-                                            .strong()
-                                            .color(pal.text),
-                                    );
-                                    if self.tools.whisper_ready()
-                                        && self.tools.whisper_model_matches_preset
-                                    {
-                                        let mver = self
-                                            .tools
-                                            .whisper_model
-                                            .version
-                                            .as_deref()
-                                            .unwrap_or("Siap");
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "✓ AI Caption Siap (whisper-cli + {mver})"
-                                            ))
-                                            .size(11.5)
-                                            .color(STATUS_GREEN),
-                                        );
-                                    } else if self.tools.whisper_ready() {
-                                        let mver = self
-                                            .tools
-                                            .whisper_model
-                                            .version
-                                            .as_deref()
-                                            .unwrap_or("Base");
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "! Aktif: {mver} — upgrade ke {} agar transkripsi jauh lebih akurat.",
-                                                self.config.whisper_model.short_label()
-                                            ))
-                                            .size(11.5)
-                                            .color(STATUS_AMBER),
-                                        );
-                                    } else {
-                                        ui.label(
-                                            RichText::new(
-                                                "○ Belum terpasang — pasang 1-klik untuk auto caption offline saat YouTube tanpa subtitle atau video lokal.",
-                                            )
-                                            .size(11.5)
-                                            .color(pal.muted),
-                                        );
-                                    }
-                                });
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let needs_install_or_upgrade = !self.tools.whisper_ready()
-                                        || !self.tools.whisper_model_matches_preset;
-                                    if self.installing_whisper {
-                                        ui.spinner();
-                                    } else if needs_install_or_upgrade {
-                                        let btn_lbl = if !self.tools.whisper_ready() {
-                                            format!("Pasang {}", self.config.whisper_model.short_label())
-                                        } else {
-                                            format!("Upgrade {}", self.config.whisper_model.short_label())
-                                        };
-                                        if ui.add(lime_button(&btn_lbl)).clicked() {
-                                            self.start_install_whisper(ctx);
-                                        }
-                                    }
-                                });
-                            });
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Model AI:").size(12.0).color(pal.muted));
-                                egui::ComboBox::from_id_salt("whisper_model_combo")
-                                    .selected_text(
-                                        RichText::new(self.config.whisper_model.label())
-                                            .size(12.0)
-                                            .strong(),
-                                    )
-                                    .width(270.0)
-                                    .show_ui(ui, |ui| {
-                                        for preset in WhisperModelPreset::ALL {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.config.whisper_model,
-                                                    preset,
-                                                    preset.label(),
-                                                )
-                                                .clicked()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-
-                            if self.installing_whisper {
-                                ui.add_space(6.0);
-                                let frac = self.whisper_install_percent.unwrap_or(0.0) / 100.0;
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .fill(pal.accent)
-                                        .text(self.whisper_install_status.clone()),
-                                );
-                            }
-                            if let Some(err) = &self.whisper_install_error {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(err).color(STATUS_RED).size(11.5));
-                            }
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Tip: Large-v3-Turbo (~547 MB) sangat disarankan untuk Bahasa Indonesia & istilah gaming agar kata tidak meleset. Pilih bahasa 'Indonesia' di Sub jika dialog utama Bahasa Indonesia.",
-                                )
-                                .size(11.0)
-                                .color(pal.micro),
-                            );
-
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let w_txt = if self.tools.whisper.found {
-                                    "✓ whisper-cli"
-                                } else {
-                                    "○ whisper-cli"
-                                };
-                                ui.label(RichText::new(w_txt).size(11.5).color(
-                                    if self.tools.whisper.found { STATUS_GREEN } else { pal.muted },
-                                ));
-                                if self.config.custom_whisper.is_some()
-                                    && ui.small_button("Reset").clicked()
-                                {
-                                    self.config.custom_whisper = None;
-                                    changed = true;
-                                }
-                                if ui.small_button("Pilih whisper-cli...").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new().pick_file() {
-                                        self.config.custom_whisper = Some(f);
-                                        changed = true;
-                                    }
-                                }
-
-                                ui.add_space(10.0);
-                                let m_txt = if self.tools.whisper_model.found {
-                                    "✓ model .bin"
-                                } else {
-                                    "○ model .bin"
-                                };
-                                ui.label(RichText::new(m_txt).size(11.5).color(
-                                    if self.tools.whisper_model.found {
-                                        STATUS_GREEN
-                                    } else {
-                                        pal.muted
-                                    },
-                                ));
-                                if self.config.custom_whisper_model.is_some()
-                                    && ui.small_button("Reset Model").clicked()
-                                {
-                                    self.config.custom_whisper_model = None;
-                                    changed = true;
-                                }
-                                if ui.small_button("Pilih model...").clicked() {
-                                    if let Some(f) = rfd::FileDialog::new()
-                                        .add_filter("GGML Model", &["bin"])
-                                        .pick_file()
-                                    {
-                                        self.config.custom_whisper_model = Some(f);
-                                        changed = true;
-                                    }
-                                }
-                            });
-                        });
-
-                    ui.add_space(10.0);
-                    if ui
-                        .checkbox(
-                            &mut self.config.enable_ejs_remote,
-                            "Aktifkan --remote-components ejs:github (disarankan untuk Deno)",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-
-                    ui.add_space(10.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.add(secondary_button("Cek Ulang Alat", pal)).clicked() {
-                            self.tools = ToolsState::detect(&self.config);
-                            self.start_probe_gpu_encoders(ctx);
-                        }
-                        if !self.tools.ytdlp.found || self.tools.ytdlp_outdated {
-                            if self.updating_ytdlp {
-                                ui.spinner();
-                                ui.label(&self.ytdlp_update_status);
-                            } else if ui.add(lime_button("Update yt-dlp Otomatis")).clicked() {
-                                self.start_update_ytdlp(ctx);
-                            }
-                        }
-                        if !self.tools.ffmpeg.found || self.tools.ffmpeg_known_bug {
-                            let ff_label = if self.tools.ffmpeg_known_bug {
-                                "Pasang FFmpeg 8.0.1 Stabil"
-                            } else {
-                                "Pasang FFmpeg Otomatis"
-                            };
-                            if self.installing_ffmpeg {
-                                ui.spinner();
-                                ui.label(&self.ffmpeg_install_status);
-                            } else if ui.add(lime_button(ff_label)).clicked() {
-                                self.start_install_ffmpeg(ctx);
-                            }
-                        }
-                        if !self.tools.deno.found {
-                            if self.installing_deno {
-                                ui.spinner();
-                                ui.label(&self.deno_install_status);
-                            } else if ui.add(lime_button("Pasang Deno Otomatis")).clicked() {
-                                self.start_install_deno(ctx);
-                            }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(secondary_button("Tutup", pal).min_size(Vec2::new(82.0, 30.0)))
+                            .clicked()
+                        {
+                            close_clicked = true;
                         }
                     });
-
-                    if self.tools.ffmpeg_known_bug && !self.installing_ffmpeg {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Catatan: FFmpeg 8.1 terdeteksi — versi ini sering macet atau menghasilkan file rusak saat memotong video YouTube (--download-sections). Klik \"Pasang FFmpeg 8.0.1 Stabil\" di atas untuk memperbaikinya.")
-                                .color(STATUS_AMBER)
-                                .size(12.0),
-                        );
-                    }
-
-                    if self.tools.ytdlp_outdated && !self.updating_ytdlp {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "Catatan: yt-dlp versi {} sudah cukup lama dan berisiko gagal Error 403 di YouTube.",
-                                self.tools.ytdlp.version.as_deref().unwrap_or("-")
-                            ))
-                            .color(STATUS_AMBER)
-                            .size(12.0),
-                        );
-                    }
-
-                    if let Some(err) = &self.ffmpeg_install_error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(err).color(STATUS_RED).size(12.0));
-                    }
-                    if let Some(err) = &self.ytdlp_update_error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(err).color(STATUS_RED).size(12.0));
-                    }
-                    if let Some(err) = &self.deno_install_error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(err).color(STATUS_RED).size(12.0));
-                    }
                 });
 
-                if changed {
+                if config_changed {
                     self.config.save();
+                }
+                if tools_reprobe_needed {
                     self.tools = ToolsState::detect(&self.config);
                     self.start_probe_gpu_encoders(ctx);
                 }
             });
-        self.show_settings = open;
+
+        self.show_settings = open && !close_clicked;
     }
 
-    fn render_help_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
-        if !self.show_help {
+    fn render_settings_nav_rail(&mut self, ui: &mut egui::Ui, pal: &Palette, horizontal: bool) {
+        let tools_warn = !self.tools.required_tools_ready()
+            || self.tools.ffmpeg_known_bug
+            || self.tools.ytdlp_outdated;
+        let ai_ready = self.config.ai.is_active_ready();
+        let render_ready = self.tools.whisper_ready() || !self.available_gpu_encoders.is_empty();
+
+        let tabs: [(SettingsTab, &str, Option<Color32>); 4] = [
+            (
+                SettingsTab::Tools,
+                "Alat & Engine",
+                Some(if tools_warn { STATUS_AMBER } else { STATUS_GREEN }),
+            ),
+            (
+                SettingsTab::AiViral,
+                "AI Viral Finder",
+                Some(if ai_ready { STATUS_GREEN } else { pal.micro }),
+            ),
+            (
+                SettingsTab::RenderCaption,
+                "Render & Caption",
+                Some(if render_ready { STATUS_GREEN } else { pal.micro }),
+            ),
+            (SettingsTab::General, "Umum & Simpan", None),
+        ];
+
+        if horizontal {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for (tab, label, dot) in tabs {
+                    let active = self.settings_tab == tab;
+                    if settings_nav_pill(ui, pal, label, active, dot, false).clicked() {
+                        self.settings_tab = tab;
+                    }
+                }
+            });
+        } else {
+            egui::Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.control_border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(152.0);
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for (tab, label, dot) in tabs {
+                        let active = self.settings_tab == tab;
+                        if settings_nav_pill(ui, pal, label, active, dot, true).clicked() {
+                            self.settings_tab = tab;
+                        }
+                    }
+                });
+        }
+    }
+
+    fn render_active_settings_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        config_changed: &mut bool,
+        tools_reprobe_needed: &mut bool,
+    ) {
+        match self.settings_tab {
+            SettingsTab::Tools => {
+                self.render_settings_tools_tab(ui, ctx, pal, config_changed, tools_reprobe_needed);
+            }
+            SettingsTab::AiViral => {
+                self.render_settings_ai_tab(ui, ctx, pal, config_changed);
+            }
+            SettingsTab::RenderCaption => {
+                self.render_settings_render_tab(
+                    ui,
+                    ctx,
+                    pal,
+                    config_changed,
+                    tools_reprobe_needed,
+                );
+            }
+            SettingsTab::General => {
+                self.render_settings_general_tab(ui, pal, config_changed);
+            }
+        }
+    }
+
+    fn render_settings_tools_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        config_changed: &mut bool,
+        tools_reprobe_needed: &mut bool,
+    ) {
+        let all_ready = self.tools.required_tools_ready()
+            && !self.tools.ffmpeg_known_bug
+            && !self.tools.ytdlp_outdated;
+        let missing_any = !self.tools.required_tools_ready();
+
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    if all_ready {
+                        ui.label(
+                            RichText::new("✓ Semua Alat Wajib Siap")
+                                .size(13.5)
+                                .strong()
+                                .color(STATUS_GREEN),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("! Ada Alat Perlu Dipasang atau Diperbarui")
+                                .size(13.5)
+                                .strong()
+                                .color(if missing_any { STATUS_RED } else { STATUS_AMBER }),
+                        );
+                    }
+                    ui.label(
+                        RichText::new("Clipper mendeteksi yt-dlp, ffmpeg, dan deno secara otomatis dari folder lokal maupun PATH.")
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_button("Cek Ulang Alat", pal)).clicked() {
+                        *tools_reprobe_needed = true;
+                    }
+                    if missing_any {
+                        let any_installing =
+                            self.installing_ffmpeg || self.updating_ytdlp || self.installing_deno;
+                        if any_installing {
+                            ui.spinner();
+                        } else if ui.add(lime_button("Pasang Semua")).clicked() {
+                            self.start_install_all_required_tools(ctx);
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        if render_tool_row(
+            ui,
+            "yt-dlp",
+            &self.assets.tool_ytdlp,
+            &self.tools.ytdlp,
+            self.tools.ytdlp_outdated.then_some("versi lama"),
+            &mut self.config.custom_ytdlp,
+            pal,
+        ) {
+            *config_changed = true;
+            *tools_reprobe_needed = true;
+        }
+        ui.add_space(6.0);
+        if render_tool_row(
+            ui,
+            "ffmpeg",
+            &self.assets.tool_ffmpeg,
+            &self.tools.ffmpeg,
+            self.tools.ffmpeg_known_bug.then_some("bug 8.1"),
+            &mut self.config.custom_ffmpeg,
+            pal,
+        ) {
+            *config_changed = true;
+            *tools_reprobe_needed = true;
+        }
+        ui.add_space(6.0);
+        if render_tool_row(
+            ui,
+            "deno",
+            &self.assets.tool_deno,
+            &self.tools.deno,
+            None,
+            &mut self.config.custom_deno,
+            pal,
+        ) {
+            *config_changed = true;
+            *tools_reprobe_needed = true;
+        }
+
+        let needs_ytdlp = !self.tools.ytdlp.found || self.tools.ytdlp_outdated;
+        let needs_ffmpeg = !self.tools.ffmpeg.found || self.tools.ffmpeg_known_bug;
+        let needs_deno = !self.tools.deno.found;
+
+        if needs_ytdlp
+            || needs_ffmpeg
+            || needs_deno
+            || self.updating_ytdlp
+            || self.installing_ffmpeg
+            || self.installing_deno
+            || self.ffmpeg_install_error.is_some()
+            || self.ytdlp_update_error.is_some()
+            || self.deno_install_error.is_some()
+        {
+            ui.add_space(8.0);
+            settings_card(pal).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if needs_ytdlp || self.updating_ytdlp {
+                        if self.updating_ytdlp {
+                            ui.spinner();
+                            ui.label(RichText::new(&self.ytdlp_update_status).size(11.5));
+                        } else if ui.add(lime_button("Update yt-dlp Otomatis")).clicked() {
+                            self.start_update_ytdlp(ctx);
+                        }
+                    }
+                    if needs_ffmpeg || self.installing_ffmpeg {
+                        let ff_label = if self.tools.ffmpeg_known_bug {
+                            "Pasang FFmpeg 8.0.1 Stabil"
+                        } else {
+                            "Pasang FFmpeg Otomatis"
+                        };
+                        if self.installing_ffmpeg {
+                            ui.spinner();
+                            ui.label(RichText::new(&self.ffmpeg_install_status).size(11.5));
+                        } else if ui.add(lime_button(ff_label)).clicked() {
+                            self.start_install_ffmpeg(ctx);
+                        }
+                    }
+                    if needs_deno || self.installing_deno {
+                        if self.installing_deno {
+                            ui.spinner();
+                            ui.label(RichText::new(&self.deno_install_status).size(11.5));
+                        } else if ui.add(lime_button("Pasang Deno Otomatis")).clicked() {
+                            self.start_install_deno(ctx);
+                        }
+                    }
+                });
+
+                if self.tools.ffmpeg_known_bug && !self.installing_ffmpeg {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Catatan: FFmpeg 8.1 terdeteksi — versi ini sering macet atau menghasilkan file rusak saat memotong video YouTube. Klik \"Pasang FFmpeg 8.0.1 Stabil\" di atas.")
+                            .color(STATUS_AMBER)
+                            .size(11.5),
+                    );
+                }
+                if self.tools.ytdlp_outdated && !self.updating_ytdlp {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Catatan: yt-dlp versi {} sudah lama dan berisiko gagal Error 403 di YouTube.",
+                            self.tools.ytdlp.version.as_deref().unwrap_or("-")
+                        ))
+                        .color(STATUS_AMBER)
+                        .size(11.5),
+                    );
+                }
+                if let Some(err) = &self.ffmpeg_install_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(STATUS_RED).size(11.5));
+                }
+                if let Some(err) = &self.ytdlp_update_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(STATUS_RED).size(11.5));
+                }
+                if let Some(err) = &self.deno_install_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(STATUS_RED).size(11.5));
+                }
+            });
+        }
+    }
+
+    fn render_settings_ai_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        config_changed: &mut bool,
+    ) {
+        let active_provider = self.config.ai.provider;
+        let active_is_auto = self.config.ai.is_auto_model_selected(active_provider);
+        let active_model_label = if active_is_auto {
+            if let Some(resolved) = self.last_resolved_ai_model.get(&active_provider) {
+                format!("Otomatis -> {resolved}")
+            } else {
+                self.config.ai.model_display_label(active_provider)
+            }
+        } else {
+            self.config.ai.effective_model(active_provider)
+        };
+        let active_ready = self.config.ai.is_active_ready();
+
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new("AI Pencari Momen Trending (BYOK)")
+                            .size(13.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new("Ambil transkrip YouTube super cepat lalu analisis momen viral dengan API Key atau LLM lokal Anda sendiri.")
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let badge_col = if active_ready { STATUS_GREEN } else { STATUS_AMBER };
+                    let badge_txt = if active_ready {
+                        format!(
+                            "✓ Siap · {} ({})",
+                            active_provider.label(),
+                            active_model_label
+                        )
+                    } else {
+                        format!("○ Perlu Konfigurasi · {}", active_provider.label())
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            badge_col.r(),
+                            badge_col.g(),
+                            badge_col.b(),
+                            22,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, badge_col))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(badge_txt).size(11.5).strong().color(badge_col));
+                        });
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.label(RichText::new("Pilih Provider AI:").size(11.5).color(pal.muted));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for p in AiProvider::ALL {
+                    let selected = self.config.ai.provider == p;
+                    let configured = self.config.ai.is_provider_configured(p);
+                    let lbl = if configured {
+                        format!("✓ {}", p.label())
+                    } else {
+                        p.label().to_string()
+                    };
+                    let fill = if selected {
+                        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 28)
+                    } else {
+                        pal.control
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.5_f32, pal.accent)
+                    } else {
+                        Stroke::new(1.0_f32, pal.control_border)
+                    };
+                    let txt_col = if selected {
+                        pal.accent
+                    } else if configured {
+                        STATUS_GREEN
+                    } else {
+                        pal.text
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(lbl).size(12.0).color(txt_col))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.config.ai.provider = p;
+                        self.ai_conn_feedback = None;
+                        *config_changed = true;
+                        if p == AiProvider::Ollama {
+                            self.start_probe_local_ai(ctx, false);
+                        }
+                    }
+                }
+            });
+        });
+
+        let p = self.config.ai.provider;
+        if p == AiProvider::Ollama {
+            if self.local_hardware.is_none() && !self.probing_local_ai {
+                self.start_probe_local_ai(ctx, false);
+            }
+            ui.add_space(8.0);
+            self.render_ollama_local_setup_card(ui, ctx, pal, config_changed);
+        }
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("Konfigurasi {}", p.label()))
+                    .size(13.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.label(RichText::new(p.short_hint()).size(11.5).color(pal.muted));
+            ui.add_space(8.0);
+
+            if p.uses_custom_base_url() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Base URL:").size(12.0).color(pal.text));
+                    if let Some(url_ref) = self.config.ai.base_url_mut(p) {
+                        if ui
+                            .add_sized(
+                                [ui.available_width().clamp(160.0, 320.0), 26.0],
+                                egui::TextEdit::singleline(url_ref).hint_text(p.default_base_url()),
+                            )
+                            .changed()
+                        {
+                            *config_changed = true;
+                        }
+                    }
+                    if ui.add(secondary_button("Default", pal)).clicked() {
+                        if let Some(url_ref) = self.config.ai.base_url_mut(p) {
+                            *url_ref = p.default_base_url().to_string();
+                            *config_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            if let Some(key_ref) = self.config.ai.api_key_mut(p) {
+                let key_lbl = if p == AiProvider::CustomOpenAi {
+                    "API Key (opsional):"
+                } else {
+                    "API Key:"
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(key_lbl).size(12.0).color(pal.text));
+                    let field_w = (ui.available_width() - 185.0).clamp(150.0, 290.0);
+                    if ui
+                        .add_sized(
+                            [field_w, 26.0],
+                            egui::TextEdit::singleline(key_ref)
+                                .password(!self.show_ai_api_key)
+                                .hint_text("Tempel API key di sini..."),
+                        )
+                        .changed()
+                    {
+                        *config_changed = true;
+                    }
+                    let eye_lbl = if self.show_ai_api_key { "Tutup" } else { "Lihat" };
+                    if ui.add(secondary_button(eye_lbl, pal)).clicked() {
+                        self.show_ai_api_key = !self.show_ai_api_key;
+                    }
+                    if ui.add(secondary_button("Tempel", pal)).clicked() {
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            if let Ok(txt) = cb.get_text() {
+                                *key_ref = txt.trim().to_string();
+                                *config_changed = true;
+                            }
+                        }
+                    }
+                    if !key_ref.is_empty() && ui.add(secondary_button("Hapus", pal)).clicked() {
+                        key_ref.clear();
+                        *config_changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                let is_auto = self.config.ai.is_auto_model_selected(p);
+                let auto_fill = if is_auto {
+                    Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 30)
+                } else {
+                    pal.control
+                };
+                let auto_stroke = if is_auto {
+                    Stroke::new(1.5_f32, pal.accent)
+                } else {
+                    Stroke::new(1.0_f32, pal.control_border)
+                };
+                let auto_col = if is_auto { pal.accent } else { pal.text };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("★ Otomatis (Terbaik & Hemat)")
+                                .size(12.0)
+                                .strong()
+                                .color(auto_col),
+                        )
+                        .fill(auto_fill)
+                        .stroke(auto_stroke)
+                        .corner_radius(CornerRadius::same(8)),
+                    )
+                    .on_hover_text("Deteksi model aktif terbaru yang paling cepat & murah secara otomatis, dan otomatis pindah jika ada model lama yang ditutup.")
+                    .clicked()
+                {
+                    *self.config.ai.model_mut(p) = "auto".to_string();
+                    *config_changed = true;
+                }
+
+                if self.discovering_ai_models {
+                    ui.spinner();
+                    ui.label(RichText::new("Mendeteksi model...").size(11.5).color(pal.muted));
+                } else if ui.add(secondary_button("Deteksi Model", pal)).clicked() {
+                    self.start_discover_ai_models(ctx);
+                }
+            });
+
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Manual (opsional):").size(11.5).color(pal.muted));
+                let model_ref = self.config.ai.model_mut(p);
+                if ui
+                    .add_sized(
+                        [240.0, 26.0],
+                        egui::TextEdit::singleline(model_ref)
+                            .hint_text("Otomatis (kosongkan atau ketik 'auto')"),
+                    )
+                    .changed()
+                {
+                    *config_changed = true;
+                }
+            });
+
+            let discovered_opt = self.discovered_ai_models.get(&p).cloned();
+            if let Some(live_list) = discovered_opt.filter(|l| !l.is_empty()) {
+                ui.add_space(5.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Model aktif ditemukan:").size(11.0).color(pal.micro));
+                    for (idx, m) in live_list.iter().take(6).enumerate() {
+                        let chosen = self.config.ai.model(p).trim() == m;
+                        let chip_lbl = if idx == 0 {
+                            format!("★ {m}")
+                        } else {
+                            m.clone()
+                        };
+                        if ui.selectable_label(chosen, chip_lbl).clicked() {
+                            *self.config.ai.model_mut(p) = m.clone();
+                            *config_changed = true;
+                        }
+                    }
+                });
+            } else {
+                let presets: Vec<&'static str> = p
+                    .suggested_models()
+                    .iter()
+                    .copied()
+                    .filter(|&m| m != "auto")
+                    .collect();
+                if !presets.is_empty() {
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Contoh model:").size(11.0).color(pal.micro));
+                        for preset in presets {
+                            let chosen = self.config.ai.model(p).trim() == preset;
+                            if ui.selectable_label(chosen, preset).clicked() {
+                                *self.config.ai.model_mut(p) = preset.to_string();
+                                *config_changed = true;
+                            }
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if self.testing_ai_conn {
+                    ui.spinner();
+                    ui.label(RichText::new("Menguji koneksi AI...").size(12.0).color(pal.muted));
+                } else if ui.add(secondary_button("Tes Koneksi AI", pal)).clicked() {
+                    self.start_test_ai_connection(ctx);
+                }
+                if let Some((ok, msg)) = &self.ai_conn_feedback {
+                    let col = if *ok { STATUS_GREEN } else { STATUS_RED };
+                    ui.label(RichText::new(msg).size(11.5).color(col));
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("Preferensi Analisis Viral")
+                    .size(13.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("Fokus Gaya Konten:").size(11.5).color(pal.muted));
+            ui.horizontal_wrapped(|ui| {
+                for style in ViralStylePreset::ALL {
+                    let chosen = self.config.ai.viral_style == style;
+                    if ui.selectable_label(chosen, style.label()).clicked() {
+                        self.config.ai.viral_style = style;
+                        *config_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Target Durasi Klip:").size(11.5).color(pal.muted));
+                for secs in [30_u32, 60, 90, 120] {
+                    let chosen = self.config.ai.viral_target_secs == secs;
+                    if ui.selectable_label(chosen, format!("{secs} dtk")).clicked() {
+                        self.config.ai.viral_target_secs = secs;
+                        *config_changed = true;
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.label(RichText::new("Jumlah Klip:").size(11.5).color(pal.muted));
+                for cnt in [3_usize, 5, 8] {
+                    let chosen = self.config.ai.viral_max_clips == cnt;
+                    if ui.selectable_label(chosen, format!("{cnt} klip")).clicked() {
+                        self.config.ai.viral_max_clips = cnt;
+                        *config_changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.ai.use_heatmap_boost, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new("Gabungkan sinyal grafik Most Replayed YouTube ke AI")
+                        .size(12.0)
+                        .color(pal.text),
+                );
+            });
+        });
+    }
+
+    fn render_ollama_local_setup_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        config_changed: &mut bool,
+    ) {
+        let mut trigger_rescan = false;
+        let mut trigger_install_model: Option<String> = None;
+        let mut trigger_cancel = false;
+        let mut trigger_use_model: Option<String> = None;
+        let mut trigger_delete_model: Option<String> = None;
+
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new("AI Lokal Otomatis (Deteksi RAM & VRAM)")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    if self.probing_local_ai && self.local_hardware.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(
+                                    "Memindai spesifikasi GPU/VRAM, RAM, dan status Ollama...",
+                                )
+                                .size(11.5)
+                                .color(pal.muted),
+                            );
+                        });
+                    } else if let Some(hw) = &self.local_hardware {
+                        ui.label(
+                            RichText::new(hw.hardware_summary_line())
+                                .size(11.5)
+                                .color(pal.text),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.probing_local_ai {
+                        ui.spinner();
+                    } else if ui.add(secondary_button("Scan Ulang PC", pal)).clicked() {
+                        trigger_rescan = true;
+                    }
+                    let (ollama_badge, ollama_col) = if self.ollama_status.server_running {
+                        ("✓ Ollama Aktif", STATUS_GREEN)
+                    } else if self.ollama_status.binary_path.is_some() {
+                        let txt = if self.ollama_status.binary_managed_by_clipper {
+                            "✓ Ollama Portable (Auto-Start)"
+                        } else {
+                            "✓ Ollama Sistem (Auto-Start)"
+                        };
+                        (txt, STATUS_CYAN)
+                    } else {
+                        ("○ Ollama Belum Terpasang", STATUS_AMBER)
+                    };
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            ollama_col.r(),
+                            ollama_col.g(),
+                            ollama_col.b(),
+                            20,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, ollama_col))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(ollama_badge)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(ollama_col),
+                            );
+                        });
+                });
+            });
+
+            if let Some(hw) = self.local_hardware.clone() {
+                let options = curated_models_for_hardware(&hw);
+                if self.selected_ollama_install_model.trim().is_empty() {
+                    self.selected_ollama_install_model = hw.primary_model_id().to_string();
+                }
+                let selected_id = self.selected_ollama_install_model.clone();
+                let selected_opt = options
+                    .iter()
+                    .find(|o| o.id == selected_id)
+                    .unwrap_or(&options[0]);
+                let model_installed = self.ollama_status.has_model(selected_opt.id);
+
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.control_border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Tier PC: {}", hw.tier_label()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(pal.accent),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· Context otomatis {}K token",
+                                    hw.recommended_num_ctx() / 1024
+                                ))
+                                .size(11.0)
+                                .color(pal.muted),
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Model Unduhan:").size(12.0).color(pal.text));
+                            egui::ComboBox::from_id_salt("ollama_tier_model_combo")
+                                .selected_text(
+                                    RichText::new(format!(
+                                        "{} (~{:.1} GB) — {}",
+                                        selected_opt.id,
+                                        selected_opt.size_gb,
+                                        selected_opt.role_badge
+                                    ))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(pal.text),
+                                )
+                                .width(ui.available_width().clamp(240.0, 440.0))
+                                .show_ui(ui, |ui| {
+                                    for opt in &options {
+                                        let installed_tag =
+                                            if self.ollama_status.has_model(opt.id) {
+                                                " [Terpasang]"
+                                            } else {
+                                                ""
+                                            };
+                                        let label = format!(
+                                            "{} (~{:.1} GB, min {} GB VRAM) · {}{}",
+                                            opt.id,
+                                            opt.size_gb,
+                                            opt.min_vram_gb,
+                                            opt.role_badge,
+                                            installed_tag
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.selected_ollama_install_model,
+                                            opt.id.to_string(),
+                                            label,
+                                        );
+                                    }
+                                });
+                        });
+
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(selected_opt.summary)
+                                .size(11.0)
+                                .color(pal.muted),
+                        );
+
+                        if hw.is_cpu_fallback() {
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new(
+                                    "Catatan: PC tidak memiliki GPU diskrit VRAM besar sehingga inferensi berjalan di CPU (lebih lambat). Untuk hasil instan di PC ringan, Anda juga bisa memakai Gemini API gratis.",
+                                )
+                                .size(11.0)
+                                .color(STATUS_AMBER),
+                            );
+                        }
+
+                        if let Some(free_gb) = hw.free_disk_gb {
+                            let need_gb = selected_opt.size_gb.ceil() as u64 + 2;
+                            if !model_installed && free_gb < need_gb {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Peringatan: Sisa ruang disk {free_gb} GB terdeteksi hampir penuh (disarankan minimal {need_gb} GB bebas)."
+                                    ))
+                                    .size(11.0)
+                                    .color(STATUS_RED),
+                                );
+                            }
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if self.installing_ollama {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new(&self.ollama_setup_status)
+                                        .size(11.5)
+                                        .color(pal.text),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("× Batal")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(STATUS_RED)
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_cancel = true;
+                                }
+                            } else if model_installed && self.ollama_status.binary_path.is_some() {
+                                if ui
+                                    .add(lime_button(&format!(
+                                        "✓ Pakai Model {}",
+                                        selected_opt.id
+                                    )))
+                                    .clicked()
+                                {
+                                    trigger_use_model = Some(selected_opt.id.to_string());
+                                }
+                            } else {
+                                let est_size = lookup_model_size_gb(selected_opt.id)
+                                    .unwrap_or(selected_opt.size_gb);
+                                let cta = if self.ollama_status.binary_path.is_none()
+                                    && !self.ollama_status.server_running
+                                {
+                                    format!(
+                                        "⬇ Pasang Ollama & Unduh {} (~{est_size:.1} GB + engine)",
+                                        selected_opt.id
+                                    )
+                                } else {
+                                    format!(
+                                        "⬇ Unduh Model {} (~{est_size:.1} GB)",
+                                        selected_opt.id
+                                    )
+                                };
+                                if ui.add(lime_button(&cta)).clicked() {
+                                    trigger_install_model = Some(selected_opt.id.to_string());
+                                }
+                            }
+                        });
+
+                        if self.installing_ollama {
+                            if let Some(pct) = self.ollama_setup_percent {
+                                ui.add_space(5.0);
+                                ui.add(
+                                    egui::ProgressBar::new((pct / 100.0).clamp(0.0, 1.0))
+                                        .desired_width(ui.available_width())
+                                        .text(format!("{pct:.0}%")),
+                                );
+                            }
+                        } else if !self.ollama_setup_status.is_empty()
+                            && self.ollama_setup_error.is_none()
+                        {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(&self.ollama_setup_status)
+                                    .size(11.0)
+                                    .color(STATUS_GREEN),
+                            );
+                        }
+                        if let Some(err) = &self.ollama_setup_error {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).size(11.0).color(STATUS_RED));
+                        }
+                    });
+
+                if !self.ollama_status.installed_models.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Model Lokal Terpasang ({}):",
+                            self.ollama_status.installed_models.len()
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    for m in &self.ollama_status.installed_models {
+                        let active = self
+                            .config
+                            .ai
+                            .model(AiProvider::Ollama)
+                            .trim()
+                            .eq_ignore_ascii_case(&m.name);
+                        let busy_del =
+                            self.deleting_ollama_model.as_deref() == Some(m.name.as_str());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("• {} ({:.1} GB)", m.name, m.size_gb()))
+                                    .size(11.5)
+                                    .color(if active { pal.accent } else { pal.text }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if busy_del {
+                                    ui.spinner();
+                                } else if ui
+                                    .add_enabled(
+                                        !self.installing_ollama,
+                                        egui::Button::new(
+                                            RichText::new("Hapus").size(10.5).color(STATUS_RED),
+                                        )
+                                        .fill(pal.control)
+                                        .stroke(Stroke::new(1.0_f32, pal.control_border))
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_delete_model = Some(m.name.clone());
+                                }
+                                let use_lbl = if active { "Dipakai ✓" } else { "Pakai" };
+                                if ui.selectable_label(active, use_lbl).clicked() {
+                                    trigger_use_model = Some(m.name.clone());
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+        });
+
+        if trigger_rescan {
+            self.start_probe_local_ai(ctx, true);
+        }
+        if trigger_cancel {
+            self.cancel_ollama_setup();
+        }
+        if let Some(m) = trigger_install_model {
+            self.start_ollama_setup_and_pull(ctx, m);
+        }
+        if let Some(m) = trigger_use_model {
+            *self.config.ai.model_mut(AiProvider::Ollama) = m.clone();
+            self.last_resolved_ai_model.insert(AiProvider::Ollama, m);
+            *config_changed = true;
+        }
+        if let Some(m) = trigger_delete_model {
+            self.start_delete_ollama_model(ctx, m);
+        }
+    }
+
+    fn render_settings_render_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        config_changed: &mut bool,
+        tools_reprobe_needed: &mut bool,
+    ) {
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Akselerasi GPU (Render Video)")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    if self.probing_gpu {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Mendeteksi encoder GPU...")
+                                    .size(11.5)
+                                    .color(pal.muted),
+                            );
+                        });
+                    } else if !self.available_gpu_encoders.is_empty() {
+                        let list = self
+                            .available_gpu_encoders
+                            .iter()
+                            .map(|e| e.display_label())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.label(
+                            RichText::new(format!("✓ GPU Siap: {list}"))
+                                .size(11.5)
+                                .color(STATUS_GREEN),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "○ Tidak ada encoder GPU terdeteksi — menggunakan CPU (libx264)",
+                            )
+                            .size(11.5)
+                            .color(pal.muted),
+                        );
+                    }
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("encoder_combo")
+                        .selected_text(
+                            RichText::new(self.config.video_encoder.label())
+                                .size(12.0)
+                                .strong(),
+                        )
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for pref in VideoEncoderPreference::ALL {
+                                let available = match pref {
+                                    VideoEncoderPreference::Auto | VideoEncoderPreference::Cpu => {
+                                        true
+                                    }
+                                    VideoEncoderPreference::Nvenc => {
+                                        self.available_gpu_encoders.contains(&GpuEncoder::Nvenc)
+                                    }
+                                    VideoEncoderPreference::Amf => {
+                                        self.available_gpu_encoders.contains(&GpuEncoder::Amf)
+                                    }
+                                    VideoEncoderPreference::Qsv => {
+                                        self.available_gpu_encoders.contains(&GpuEncoder::Qsv)
+                                    }
+                                };
+                                let item_text = if available {
+                                    pref.label().to_string()
+                                } else {
+                                    format!("{} — tidak terdeteksi", pref.label())
+                                };
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.video_encoder,
+                                        pref,
+                                        item_text,
+                                    )
+                                    .clicked()
+                                {
+                                    *config_changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Saat Potong Presisi atau Rasio 9:16 aktif, GPU mengambil alih encode video agar CPU lebih ringan. Jika GPU gagal, Clipper otomatis beralih ke CPU.",
+                )
+                .size(11.5)
+                .color(pal.micro),
+            );
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("AI Auto Caption (Gaya CapCut / Whisper.cpp)")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    if self.tools.whisper_ready() && self.tools.whisper_model_matches_preset {
+                        let mver = self
+                            .tools
+                            .whisper_model
+                            .version
+                            .as_deref()
+                            .unwrap_or("Siap");
+                        ui.label(
+                            RichText::new(format!("✓ AI Caption Siap (whisper-cli + {mver})"))
+                                .size(11.5)
+                                .color(STATUS_GREEN),
+                        );
+                    } else if self.tools.whisper_ready() {
+                        let mver = self
+                            .tools
+                            .whisper_model
+                            .version
+                            .as_deref()
+                            .unwrap_or("Base");
+                        ui.label(
+                            RichText::new(format!(
+                                "! Aktif: {mver} — upgrade ke {} agar transkripsi jauh lebih akurat.",
+                                self.config.whisper_model.short_label()
+                            ))
+                            .size(11.5)
+                            .color(STATUS_AMBER),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "○ Belum terpasang — pasang 1-klik untuk auto caption offline saat YouTube tanpa subtitle atau video lokal.",
+                            )
+                            .size(11.5)
+                            .color(pal.muted),
+                        );
+                    }
+                });
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let needs_install_or_upgrade =
+                        !self.tools.whisper_ready() || !self.tools.whisper_model_matches_preset;
+                    if self.installing_whisper {
+                        ui.spinner();
+                    } else if needs_install_or_upgrade {
+                        let btn_lbl = if !self.tools.whisper_ready() {
+                            format!("Pasang {}", self.config.whisper_model.short_label())
+                        } else {
+                            format!("Upgrade {}", self.config.whisper_model.short_label())
+                        };
+                        if ui.add(lime_button(&btn_lbl)).clicked() {
+                            self.start_install_whisper(ctx);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Model AI:").size(12.0).color(pal.muted));
+                egui::ComboBox::from_id_salt("whisper_model_combo")
+                    .selected_text(
+                        RichText::new(self.config.whisper_model.label())
+                            .size(12.0)
+                            .strong(),
+                    )
+                    .width(270.0)
+                    .show_ui(ui, |ui| {
+                        for preset in WhisperModelPreset::ALL {
+                            if ui
+                                .selectable_value(
+                                    &mut self.config.whisper_model,
+                                    preset,
+                                    preset.label(),
+                                )
+                                .clicked()
+                            {
+                                *config_changed = true;
+                                *tools_reprobe_needed = true;
+                            }
+                        }
+                    });
+            });
+
+            if self.installing_whisper {
+                ui.add_space(6.0);
+                let frac = self.whisper_install_percent.unwrap_or(0.0) / 100.0;
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(pal.accent)
+                        .text(self.whisper_install_status.clone()),
+                );
+            }
+            if let Some(err) = &self.whisper_install_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).color(STATUS_RED).size(11.5));
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Tip: Large-v3-Turbo (~547 MB) sangat disarankan untuk Bahasa Indonesia & istilah gaming agar kata tidak meleset. Pilih bahasa 'Indonesia' di Sub jika dialog utama Bahasa Indonesia.",
+                )
+                .size(11.0)
+                .color(pal.micro),
+            );
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let w_txt = if self.tools.whisper.found {
+                    "✓ whisper-cli"
+                } else {
+                    "○ whisper-cli"
+                };
+                ui.label(
+                    RichText::new(w_txt).size(11.5).color(if self.tools.whisper.found {
+                        STATUS_GREEN
+                    } else {
+                        pal.muted
+                    }),
+                );
+                if self.config.custom_whisper.is_some() && ui.small_button("Reset").clicked() {
+                    self.config.custom_whisper = None;
+                    *config_changed = true;
+                    *tools_reprobe_needed = true;
+                }
+                if ui.small_button("Pilih whisper-cli...").clicked() {
+                    if let Some(f) = rfd::FileDialog::new().pick_file() {
+                        self.config.custom_whisper = Some(f);
+                        *config_changed = true;
+                        *tools_reprobe_needed = true;
+                    }
+                }
+
+                ui.add_space(10.0);
+                let m_txt = if self.tools.whisper_model.found {
+                    "✓ model .bin"
+                } else {
+                    "○ model .bin"
+                };
+                ui.label(
+                    RichText::new(m_txt)
+                        .size(11.5)
+                        .color(if self.tools.whisper_model.found {
+                            STATUS_GREEN
+                        } else {
+                            pal.muted
+                        }),
+                );
+                if self.config.custom_whisper_model.is_some()
+                    && ui.small_button("Reset Model").clicked()
+                {
+                    self.config.custom_whisper_model = None;
+                    *config_changed = true;
+                    *tools_reprobe_needed = true;
+                }
+                if ui.small_button("Pilih model...").clicked() {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("GGML Model", &["bin"])
+                        .pick_file()
+                    {
+                        self.config.custom_whisper_model = Some(f);
+                        *config_changed = true;
+                        *tools_reprobe_needed = true;
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_settings_general_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        config_changed: &mut bool,
+    ) {
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(
+                        RichText::new("Folder Output Default")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(self.config.download_dir.display().to_string())
+                            .monospace()
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_button("Buka Folder", pal)).clicked() {
+                        open_folder_in_explorer(&self.config.download_dir);
+                    }
+                    if ui.add(secondary_button("Ubah Folder...", pal)).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.config.download_dir = dir;
+                            self.refresh_results_cache();
+                            *config_changed = true;
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Cookies Browser")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Atasi error anti-bot / 18+ / member YouTube (tutup browser bila muncul error lock).",
+                        )
+                        .size(11.5)
+                        .color(pal.micro),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("cookies_combo")
+                        .selected_text(
+                            RichText::new(self.config.browser_cookies.label())
+                                .size(12.0)
+                                .strong(),
+                        )
+                        .width(155.0)
+                        .show_ui(ui, |ui| {
+                            for src in BrowserCookieSource::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.browser_cookies,
+                                        src,
+                                        src.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    *config_changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("Preferensi Aplikasi")
+                    .size(13.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.add_space(6.0);
+
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.subfolder_per_video, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new("Simpan hasil ke subfolder otomatis per judul video")
+                        .size(12.0)
+                        .color(pal.text),
+                );
+            });
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.notify_sound, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new("Putar suara notifikasi saat unduhan selesai")
+                        .size(12.0)
+                        .color(pal.text),
+                );
+            });
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.auto_position_viral, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Otomatis posisikan Part 1 ke Momen Most Replayed #1 saat link dimuat",
+                    )
+                    .size(12.0)
+                    .color(pal.text),
+                );
+            });
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.enable_ejs_remote, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new(
+                        "Aktifkan --remote-components ejs:github (disarankan untuk Deno)",
+                    )
+                    .size(12.0)
+                    .color(pal.text),
+                );
+            });
+        });
+    }
+
+    fn render_ai_viral_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+        total_dur: f64,
+        downloading: bool,
+        can_play: bool,
+    ) {
+        ui.add_space(8.0);
+        let mut trigger_analyze = false;
+        let mut trigger_cancel = false;
+        let mut trigger_open_ai_settings = false;
+        let mut trigger_open_transcript = false;
+        let mut trigger_use_all = false;
+        let mut picked_clip: Option<(AiViralClip, bool)> = None;
+        let mut add_clip: Option<AiViralClip> = None;
+        let mut ai_cfg_changed = false;
+
+        egui::Frame::new()
+            .fill(pal.input_bg)
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 70),
+            ))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    ui.label(
+                        RichText::new("AI Pencari Momen Trending")
+                            .size(12.5)
+                            .strong()
+                            .color(pal.accent),
+                    );
+
+                    let p = self.config.ai.provider;
+                    let ai_ready = self.config.ai.is_active_ready();
+                    let pill_txt = if ai_ready {
+                        if !self.config.ai.is_auto_model_selected(p) {
+                            format!("{} · {}", p.label(), self.config.ai.effective_model(p))
+                        } else if let Some(resolved) = self.last_resolved_ai_model.get(&p) {
+                            format!("{} · {resolved} (Auto)", p.label())
+                        } else {
+                            format!("{} · Otomatis", p.label())
+                        }
+                    } else {
+                        format!("Atur {}", p.label())
+                    };
+                    let pill_col = if ai_ready { pal.text } else { STATUS_AMBER };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(pill_txt).size(11.0).color(pill_col))
+                                .fill(pal.control)
+                                .stroke(Stroke::new(1.0_f32, pal.control_border))
+                                .corner_radius(CornerRadius::same(6)),
+                        )
+                        .on_hover_text("Klik untuk mengganti provider atau API Key AI")
+                        .clicked()
+                    {
+                        trigger_open_ai_settings = true;
+                    }
+
+                    egui::ComboBox::from_id_salt("home_viral_style_combo")
+                        .selected_text(
+                            RichText::new(self.config.ai.viral_style.label())
+                                .size(11.0)
+                                .color(pal.text),
+                        )
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for style in ViralStylePreset::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.config.ai.viral_style,
+                                        style,
+                                        style.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    ai_cfg_changed = true;
+                                }
+                            }
+                        });
+
+                    for secs in [30_u32, 60, 90] {
+                        let chosen = self.config.ai.viral_target_secs == secs;
+                        if ui
+                            .selectable_label(chosen, format!("{secs}d"))
+                            .clicked()
+                        {
+                            self.config.ai.viral_target_secs = secs;
+                            ai_cfg_changed = true;
+                        }
+                    }
+
+                    for cnt in [3_usize, 5, 8] {
+                        let chosen = self.config.ai.viral_max_clips == cnt;
+                        if ui
+                            .selectable_label(chosen, format!("{cnt}x"))
+                            .on_hover_text(format!("Minta {cnt} rekomendasi klip dari AI"))
+                            .clicked()
+                        {
+                            self.config.ai.viral_max_clips = cnt;
+                            ai_cfg_changed = true;
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.analyzing_ai_viral {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("× Batal").size(11.5).color(Color32::WHITE).strong(),
+                                    )
+                                    .fill(STATUS_RED)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                trigger_cancel = true;
+                            }
+                            ui.spinner();
+                        } else if !ai_ready {
+                            if ui
+                                .add(lime_button("Atur Key AI").min_size(Vec2::new(96.0, 28.0)))
+                                .clicked()
+                            {
+                                trigger_open_ai_settings = true;
+                            }
+                        } else {
+                            let cta = if self.ai_viral_result.is_some() {
+                                "Analisis Ulang"
+                            } else {
+                                "Analisis Momen Trending"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !downloading,
+                                    lime_button(cta).min_size(Vec2::new(150.0, 28.0)),
+                                )
+                                .clicked()
+                            {
+                                trigger_analyze = true;
+                            }
+                        }
+                    });
+                });
+
+                if self.analyzing_ai_viral && !self.ai_viral_status.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(&self.ai_viral_status).size(11.5).color(pal.muted));
+                }
+
+                if let Some(err) = &self.ai_viral_error {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            STATUS_RED.r(),
+                            STATUS_RED.g(),
+                            STATUS_RED.b(),
+                            20,
+                        ))
+                        .stroke(Stroke::new(1.0_f32, STATUS_RED))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(err).size(11.5).color(STATUS_RED));
+                                if ui.add(secondary_button("Pengaturan AI", pal)).clicked() {
+                                    trigger_open_ai_settings = true;
+                                }
+                            });
+                        });
+                }
+
+                if let Some(res) = &self.ai_viral_result {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} segmen · {} ({})",
+                                res.transcript_source,
+                                res.transcript_cue_count,
+                                res.provider_label,
+                                res.model_name
+                            ))
+                            .size(11.0)
+                            .color(pal.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if !res.clips.is_empty()
+                                && ui
+                                    .add_enabled(
+                                        !downloading,
+                                        secondary_button("Pakai Semua Jadi Part", pal),
+                                    )
+                                    .clicked()
+                            {
+                                trigger_use_all = true;
+                            }
+                            if ui.add(secondary_button("Lihat Transkrip", pal)).clicked() {
+                                trigger_open_transcript = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(6.0);
+                    let cur_clip = &self.clips[self.selected_clip_idx];
+                    for clip in &res.clips {
+                        let is_active = (cur_clip.start_sec - clip.start_sec).abs() <= 1.5
+                            && (cur_clip.end_sec - clip.end_sec).abs() <= 1.5;
+                        let score_col = if clip.viral_score >= 85 {
+                            STATUS_GREEN
+                        } else if clip.viral_score >= 70 {
+                            STATUS_CYAN
+                        } else {
+                            pal.muted
+                        };
+                        let border = if is_active {
+                            Stroke::new(1.4_f32, pal.accent)
+                        } else {
+                            Stroke::new(1.0_f32, pal.control_border)
+                        };
+
+                        egui::Frame::new()
+                            .fill(pal.control)
+                            .stroke(border)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(
+                                            score_col.r(),
+                                            score_col.g(),
+                                            score_col.b(),
+                                            24,
+                                        ))
+                                        .stroke(Stroke::new(1.0_f32, score_col))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}/100", clip.viral_score))
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(score_col),
+                                            );
+                                        });
+                                    ui.label(
+                                        RichText::new(format!("#{}", clip.rank))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(&clip.category)
+                                            .size(10.5)
+                                            .color(pal.muted),
+                                    );
+                                    let dur = (clip.end_sec - clip.start_sec).max(0.0).round() as u64;
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} – {} ({dur}d)",
+                                            format_timestamp(clip.start_sec),
+                                            format_timestamp(clip.end_sec)
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.text),
+                                    );
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add_enabled(!downloading, egui::Button::new("+ Part").small())
+                                            .on_hover_text("Tambahkan sebagai Part baru")
+                                            .clicked()
+                                        {
+                                            add_clip = Some(clip.clone());
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_play && !downloading,
+                                                egui::Button::new(
+                                                    RichText::new("▶").size(10.5).color(pal.accent),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_text("Auto-posisi & langsung putar preview")
+                                            .clicked()
+                                        {
+                                            picked_clip = Some((clip.clone(), true));
+                                        }
+                                        if ui
+                                            .add_enabled(!downloading, egui::Button::new("Pilih").small())
+                                            .on_hover_text("Terapkan waktu ke Part aktif")
+                                            .clicked()
+                                        {
+                                            picked_clip = Some((clip.clone(), false));
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new(&clip.title)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                if !clip.hook.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("Hook: \"{}\"", clip.hook))
+                                            .size(11.0)
+                                            .color(pal.accent),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(&clip.reason)
+                                        .size(11.0)
+                                        .color(pal.muted),
+                                );
+                            });
+                        ui.add_space(5.0);
+                    }
+                }
+            });
+
+        if ai_cfg_changed {
+            self.config.save();
+        }
+        if trigger_cancel {
+            self.cancel_ai_viral_analysis();
+        }
+        if trigger_open_ai_settings {
+            self.open_settings_at(SettingsTab::AiViral);
+        }
+        if trigger_analyze {
+            self.start_ai_viral_analysis(ctx);
+        }
+        if trigger_open_transcript {
+            self.show_transcript_modal = true;
+        }
+        if trigger_use_all {
+            self.apply_all_ai_viral_clips(ctx);
+        }
+        if let Some((clip, auto_play)) = picked_clip {
+            self.apply_ai_viral_clip_to_active(ctx, &clip, auto_play);
+        }
+        if let Some(clip) = add_clip {
+            self.stop_preview_playback();
+            self.add_new_clip(
+                total_dur,
+                Some(sanitize_clip_label(&clip.title)),
+                Some((clip.start_sec, clip.end_sec)),
+            );
+            self.set_scrub_preview(ctx, ScrubHandle::Start, clip.start_sec);
+        }
+    }
+
+    fn render_transcript_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
+        if !self.show_transcript_modal {
             return;
         }
-        let mut open = self.show_help;
-        egui::Window::new("Panduan Singkat Clipper")
+        let Some(res) = self.ai_viral_result.as_ref() else {
+            self.show_transcript_modal = false;
+            return;
+        };
+
+        let mut open = self.show_transcript_modal;
+        let mut close_clicked = false;
+        let screen = ctx.screen_rect();
+        let max_w = (screen.width() - 64.0).clamp(500.0, 760.0);
+        let max_h = (screen.height() - 96.0).clamp(320.0, 560.0);
+        let source = res.transcript_source.clone();
+        let cue_count = res.transcript_cue_count;
+        let mut text = res.transcript_text.clone();
+
+        egui::Window::new("Transkrip Video")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .default_width(max_w)
+            .max_width(max_w)
+            .constrain(true)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Cara memotong video YouTube:").strong().color(pal.text));
-                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{source} · {cue_count} segmen"))
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(secondary_button("Tutup", pal)).clicked() {
+                            close_clicked = true;
+                        }
+                        if ui.add(lime_button("Salin Transkrip")).clicked() {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(text.clone());
+                            }
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                ScrollArea::vertical()
+                    .id_salt("transcript_modal_scroll")
+                    .max_height((max_h - 80.0).max(200.0))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [ui.available_width(), (max_h - 90.0).max(200.0)],
+                            egui::TextEdit::multiline(&mut text).font(egui::TextStyle::Monospace),
+                        );
+                    });
+            });
+
+        self.show_transcript_modal = open && !close_clicked;
+    }
+
+    fn render_faq_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        let show_specs = matches!(self.faq_category, FaqCategory::All | FaqCategory::Specs);
+        let show_ai = matches!(self.faq_category, FaqCategory::All | FaqCategory::AiModels);
+        let show_render = matches!(
+            self.faq_category,
+            FaqCategory::All | FaqCategory::RenderCaption
+        );
+        let show_trouble = matches!(
+            self.faq_category,
+            FaqCategory::All | FaqCategory::Troubleshooting
+        );
+
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(
+                        RichText::new("FAQ & Panduan Performa Terbaik Clipper")
+                            .size(18.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Panduan lengkap spesifikasi PC, pilihan model AI paling akurat, alur potong 9:16, dan solusi kendala umum.",
+                        )
+                        .size(12.5)
+                        .color(pal.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_button("Setelan Render", pal)).clicked() {
+                        self.open_settings_at(SettingsTab::RenderCaption);
+                    }
+                    if ui.add(lime_button("Atur AI Viral Finder")).clicked() {
+                        self.open_settings_at(SettingsTab::AiViral);
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                for cat in FaqCategory::ALL {
+                    let active = self.faq_category == cat;
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(pal.accent.r(), pal.accent.g(), pal.accent.b(), 28)
+                    } else {
+                        pal.control
+                    };
+                    let stroke = if active {
+                        Stroke::new(1.5_f32, pal.accent)
+                    } else {
+                        Stroke::new(1.0_f32, pal.control_border)
+                    };
+                    let txt_col = if active { pal.accent } else { pal.text };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(cat.label()).size(12.0).color(txt_col))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.faq_category = cat;
+                    }
+                }
+            });
+        });
+
+        if show_specs {
+            ui.add_space(12.0);
+            card_frame(pal).show(ui, |ui| {
                 ui.label(
-                    RichText::new(
-                        "1. Tempel link YouTube/playlist atau seret file video lokal ke aplikasi.\n\
-                         2. Geser timeline (terlihat gelombang Most Replayed), pilih Momen Viral, atau klik Chapter.\n\
-                         3. Atur Rasio (bisa pilih 2+ rasio sekaligus: 16:9, Crop/Blur, Podcast, Gaming Webcam) & cek Preview.\n\
-                         4. Pilih AI Caption (CapCut), Tempel Klasik, atau .srt lalu klik Download / + Antrean.",
-                    )
-                    .size(12.5)
-                    .color(pal.muted),
+                    RichText::new("1. Spesifikasi PC untuk Menjalankan Clipper Terbaik")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.text),
                 );
+                ui.add_space(6.0);
+
+                egui::Frame::new()
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.control_border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if self.probing_local_ai && self.local_hardware.is_none() {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("Mendeteksi spesifikasi PC Anda...")
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                );
+                            } else if let Some(hw) = &self.local_hardware {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new(format!("PC Anda Terdeteksi: {}", hw.tier_label()))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · Rekomendasi Ollama: {} (Context {}K)",
+                                            hw.hardware_summary_line(),
+                                            hw.primary_model_id(),
+                                            hw.recommended_num_ctx() / 1024
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if self.probing_local_ai {
+                                        ui.spinner();
+                                    } else if ui.add(secondary_button("Scan Ulang PC", pal)).clicked() {
+                                        self.start_probe_local_ai(ctx, true);
+                                    }
+                                });
+                            } else {
+                                ui.label(
+                                    RichText::new("Cek otomatis RAM, VRAM GPU, & tier rekomendasi langsung di PC ini:")
+                                        .size(12.0)
+                                        .color(pal.muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(secondary_button("Deteksi Spek PC Saya", pal)).clicked() {
+                                        self.start_probe_local_ai(ctx, false);
+                                    }
+                                });
+                            }
+                        });
+                    });
+
                 ui.add_space(10.0);
-                ui.label(RichText::new("Tips Pro & Akselerasi:").strong().color(pal.text));
+                let tiers: [(&str, Color32, &str); 3] = [
+                    (
+                        "Minimal (Untuk Potong Video + AI Cloud API)",
+                        STATUS_AMBER,
+                        "• OS: Windows 10/11 64-bit · CPU: 4 Core (Intel i3/i5 Gen 8+ atau Ryzen 3/5)\n\
+                         • RAM: 8 GB DDR4 · GPU: iGPU / VRAM < 4 GB (encode CPU libx264)\n\
+                         • Penyimpanan: Minimal 5 GB SSD kosong · Rekomendasi AI: Gemini API / Groq (Cloud Gratis), Whisper Base/Small",
+                    ),
+                    (
+                        "Direkomendasikan / Sweet Spot (Cepat & Stabil)",
+                        STATUS_GREEN,
+                        "• CPU: 6+ Core (Ryzen 5 5600 / Intel i5 Gen 12+) · RAM: 16 GB\n\
+                         • GPU: RTX 2060 6 GB / RTX 3060 / RTX 4060 / RTX 5060 8 GB (NVENC super cepat)\n\
+                         • Penyimpanan: SSD NVMe 15 GB+ kosong · Rekomendasi AI: Gemini Flash Lite (Cloud) atau qwen2.5:7b (Ollama) + Whisper Large-v3-Turbo",
+                    ),
+                    (
+                        "High-End / Enthusiast Studio (Maksimal Tanpa Kompromi)",
+                        pal.accent,
+                        "• CPU: 8–16 Core (Ryzen 7/9, i7/i9) · RAM: 32–64 GB\n\
+                         • GPU: RTX 3080/4070 12 GB · RTX 4080/5080 16 GB · RTX 3090/4090/5090 (24–32 GB VRAM)\n\
+                         • Penyimpanan: SSD NVMe 30 GB+ kosong · AI Lokal: qwen2.5:14b / gemma3:12b / qwen2.5:32b (context 24K–32K token utuh)",
+                    ),
+                ];
+
+                for (idx, (title, col, body)) in tiers.into_iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(6.0);
+                    }
+                    settings_card(pal).show(ui, |ui| {
+                        ui.label(RichText::new(title).size(12.5).strong().color(col));
+                        ui.add_space(3.0);
+                        ui.label(RichText::new(body).size(11.5).color(pal.muted));
+                    });
+                }
+            });
+        }
+
+        if show_ai {
+            ui.add_space(12.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.label(
+                    RichText::new("2. Model AI yang Sangat Disarankan Agar Hasilnya Bagus")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(6.0);
+
+                settings_card(pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("A. AI Cloud API (Paling Disarankan — Instan di Semua PC)")
+                            .size(13.0)
+                            .strong()
+                            .color(STATUS_GREEN),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "• #1 Google Gemini (Sangat Disarankan) — Set model ke \"★ Otomatis (Terbaik & Hemat)\" (otomatis pilih gemini-3.5-flash-lite / flash terbaru).\n\
+                               Alasan: Gratis via aistudio.google.com, paling paham bahasa gaul Indonesia & gaming, serta context 1 juta token (bisa baca livestream 3–5 jam sekaligus).\n\
+                             • #2 Groq Cloud — Otomatis memilih llama-3.3-70b-versatile / qwen3-32b. Sangat ngebut (1–3 detik) untuk video 10–60 menit, ada kuota gratis harian.\n\
+                             • #3 OpenRouter & DeepSeek — Mode Otomatis di OpenRouter memilih model `:free` / Flash Lite terlebih dulu; DeepSeek (deepseek-chat) tajam untuk podcast/debat.\n\
+                             • #4 OpenAI — Otomatis memilih gpt-4.1-mini / gpt-4o-mini untuk hasil JSON konsisten (berbayar per token sangat murah).",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                });
+
+                ui.add_space(8.0);
+                settings_card(pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("B. AI Lokal Offline via Ollama (100% Gratis, Tanpa API Key & Tanpa Kuota)")
+                            .size(13.0)
+                            .strong()
+                            .color(STATUS_CYAN),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "• VRAM 24–32 GB (RTX 3090, RTX 4090, RTX 5090): WAJIB coba `qwen2.5:32b` (~19.9 GB) atau `gemma3:27b` (~17.0 GB). Pemahaman humor, sarkasme, dan alur cerita hampir setara AI cloud mahal (context 24K–32K token).\n\
+                             • VRAM 12–16 GB (RTX 4080, 5070 Ti, 5080, 4070, 3060 12GB): Paling ideal `qwen2.5:14b` (~9.0 GB). Cepat, penuh di VRAM GPU, & akurasi Bahasa Indonesia jauh di atas model kecil.\n\
+                             • VRAM 10–11 GB (RTX 3080 10GB, RTX 2080 Ti 11GB): Pilih `gemma3:12b` (~8.1 GB) agar pas 100% di VRAM tanpa meluber ke RAM sistem.\n\
+                             • VRAM 8 GB (RTX 5060, 4060, 3070, 2080): Sweet spot `qwen2.5:7b` (~4.7 GB) — cepat, akurat, format timestamp JSON sangat stabil.\n\
+                             • VRAM 6 GB (RTX 2060 6GB, GTX 1660): `qwen2.5:7b` (aman dengan context 8K) atau `gemma3:4b` (~3.3 GB) kalau ingin GPU lebih adem.\n\
+                             • Tanpa GPU / RAM 8–16 GB (CPU Only): `qwen2.5:3b` (1.9 GB) / `qwen2.5:1.5b` (1.0 GB) tetap bisa offline, tetapi jauh lebih lambat — untuk hasil terbaik & instan di spek ini, sangat disarankan pakai Gemini API gratis.",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                });
+
+                ui.add_space(8.0);
+                settings_card(pal).show(ui, |ui| {
+                    ui.label(
+                        RichText::new("C. Whisper AI Auto Caption (Subtitle Otomatis Gaya CapCut)")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "• Sangat Disarankan: `Large-v3-Turbo (~547 MB)` — jauh paling akurat menangkap kosakata bahasa Indonesia, istilah gaming, dan bahasa santai dibanding Small/Base.\n\
+                             • Pastikan pilihan bahasa di Home diset ke `Indonesia` (atau `Indonesia + English`) sesuai bahasa utama video agar kata-katanya tidak melenceng.",
+                        )
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                });
+            });
+        }
+
+        if show_render {
+            ui.add_space(12.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.label(
+                    RichText::new("3. Setting & Alur Kerja Agar Render Cepat & Tajam")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "• AI Caption (CapCut): pasang Whisper sekali di Pengaturan Alat agar subtitle otomatis dibuat & beranimasi perkata.\n\
-                         • Gaming Webcam & Multi-Rasio: atur posisi webcam (4 sudut) lalu centang 2+ rasio untuk merender sekaligus.\n\
-                         • Podcast Auto-Kamera: otomatis melacak pembicara Kiri/Tengah/Kanan ke bingkai 9:16.\n\
-                         • Potong Presisi + GPU: otomatis memakai GPU (NVENC / AMF / QuickSync) dengan fallback ke CPU.",
+                        "1. Aktifkan GPU Acceleration: di Setelan -> Render & Caption pastikan Encoder diset ke `Auto` sehingga NVIDIA NVENC / AMD AMF / Intel QSV aktif otomatis.\n\
+                         2. Gabungkan Heatmap + AI: centang opsi \"Gabungkan sinyal grafik Most Replayed YouTube ke AI\" agar momen yang paling sering di-replay penonton langsung jadi prioritas.\n\
+                         3. Mode 9:16 Podcast vs Gaming: pakai `9:16 Podcast Auto-Kamera` untuk video obrolan 2–3 orang, dan `9:16 Gaming Webcam` (pilih Auto Wajah atau sudut webcam manual bila streamer sering pindah posisi).\n\
+                         4. Multi-Rasio Sekali Proses: centang 16:9 + 9:16 sekaligus di Preview Rasio agar Clipper mengunduh stream cukup 1× lalu merender semua varian rasio.\n\
+                         5. Bebas Bentrok VRAM: saat memakai Ollama lokal, Clipper otomatis mengosongkan VRAM GPU segera setelah AI selesai mencari momen sehingga render FFmpeg NVENC tetap ngebut.",
                     )
                     .size(12.0)
                     .color(pal.muted),
                 );
             });
-        self.show_help = open;
+        }
+
+        if show_trouble {
+            ui.add_space(12.0);
+            card_frame(pal).show(ui, |ui| {
+                ui.label(
+                    RichText::new("4. Pertanyaan Umum & Solusi Cepat (Troubleshooting)")
+                        .size(15.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(6.0);
+
+                let faqs: [(&str, &str, bool); 5] = [
+                    (
+                        "Kenapa muncul Error 403 Forbidden atau download terasa lambat?",
+                        "• Pastikan memakai yt-dlp versi terbaru + Deno + FFmpeg 8.0.1 Stabil lewat menu Setelan -> Alat & Engine (hindari FFmpeg 8.1).\n\
+                         • Jika video berbatas usia/member/anti-bot YouTube, aktifkan Cookies Browser (Chrome/Edge/Firefox) di Setelan -> Umum & Simpan, lalu tutup browser sebentar jika muncul error file terkunci.",
+                        true,
+                    ),
+                    (
+                        "Bagaimana jika video tidak punya subtitle saat memakai AI Pencari Momen Trending?",
+                        "• Untuk video YouTube tanpa subtitle, fitur AI Pencari Momen tahap cepat membaca teks caption YouTube atau file `.srt`/`.vtt` lokal di folder yang sama dengan video.\n\
+                         • Jika video lokal belum punya subtitle, nyalakan dulu mode `AI Caption (CapCut)` atau pilih manual lewat puncak grafik `Most Replayed` pada timeline.",
+                        true,
+                    ),
+                    (
+                        "Kenapa kata-kata AI Auto Caption masih kurang tepat atau typo?",
+                        "• Buka Setelan -> Render & Caption, ganti preset model Whisper dari `Base`/`Small` ke `Large-v3-Turbo (~547 MB)` lalu klik Pasang/Perbarui model.\n\
+                         • Pastikan dropdown bahasa di sebelah AI Caption sesuai bahasa video (`Indonesia` untuk konten Indo, bukan `English`).",
+                        false,
+                    ),
+                    (
+                        "Apakah aman membagikan clipper.exe ke teman yang belum punya FFmpeg, yt-dlp, atau Ollama?",
+                        "• Aman 100%! Saat teman pertama kali membuka aplikasi, Clipper mendeteksi alat wajib (`ffmpeg`, `yt-dlp`, `deno`) dan menyediakan tombol 1-klik pasang otomatis ke folder AppData.\n\
+                         • Untuk AI lokal Ollama, teman juga tinggal klik 1× di Setelan -> AI Viral Finder agar GPU/RAM PC-nya dipindai dan dipilihkan model paling pas (atau pakai API Key Gemini gratis).",
+                        false,
+                    ),
+                    (
+                        "Bagaimana cara menghapus model Ollama lokal agar SSD tidak penuh?",
+                        "• Buka Setelan -> AI Viral Finder, pilih provider `Ollama (Lokal)`, lalu pada daftar \"Model Lokal Terpasang\" klik tombol merah `Hapus` di samping model yang ingin dibersihkan.",
+                        false,
+                    ),
+                ];
+
+                for (idx, (q, a, default_open)) in faqs.into_iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(4.0);
+                    }
+                    egui::CollapsingHeader::new(RichText::new(q).size(12.5).strong().color(pal.text))
+                        .id_salt(format!("faq_item_{idx}"))
+                        .default_open(default_open)
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(a).size(11.5).color(pal.muted));
+                        });
+                }
+            });
+        }
     }
 
     fn render_ratio_preview_modal(&mut self, ctx: &egui::Context, pal: &Palette) {
@@ -6249,6 +8520,12 @@ impl ClipperApp {
     }
 }
 
+impl Drop for ClipperApp {
+    fn drop(&mut self) {
+        shutdown_managed_ollama();
+    }
+}
+
 impl eframe::App for ClipperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_bg_messages(ctx);
@@ -6260,7 +8537,7 @@ impl eframe::App for ClipperApp {
             && self.active_tab == ActiveTab::Home
             && self.video.is_some()
             && !self.show_settings
-            && !self.show_help
+            && !self.show_transcript_modal
             && !self.show_ratio_preview_modal
             && !self.is_downloading()
             && !ctx.wants_keyboard_input()
@@ -6294,7 +8571,9 @@ impl eframe::App for ClipperApp {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if tools_locked {
+                        if self.active_tab == ActiveTab::Faq {
+                            self.render_faq_tab(ui, ctx, &pal);
+                        } else if tools_locked {
                             self.render_required_tools_lock_screen(ui, ctx, &pal);
                         } else {
                             self.render_tool_alert_strip(ui, ctx, &pal);
@@ -6303,6 +8582,7 @@ impl eframe::App for ClipperApp {
                                 ActiveTab::Queue => self.render_queue_tab(ui, ctx, &pal),
                                 ActiveTab::Results => self.render_results_tab(ui, &pal),
                                 ActiveTab::Logs => self.render_logs_tab(ui, &pal),
+                                ActiveTab::Faq => self.render_faq_tab(ui, ctx, &pal),
                             }
                         }
                     });
@@ -6339,10 +8619,10 @@ impl eframe::App for ClipperApp {
 
         self.render_settings_modal(ctx, &pal);
         if !tools_locked {
+            self.render_transcript_modal(ctx, &pal);
             self.render_ratio_preview_modal(ctx, &pal);
             self.render_expanded_preview_modal(ctx, &pal);
         }
-        self.render_help_modal(ctx, &pal);
     }
 }
 
@@ -7422,4 +9702,71 @@ fn render_mandatory_tool_card(
                 ui.label(RichText::new(err).size(11.5).color(STATUS_RED));
             }
         });
+}
+
+fn settings_card(pal: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(pal.input_bg)
+        .stroke(Stroke::new(1.0_f32, pal.control_border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+}
+
+fn settings_nav_pill(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    active: bool,
+    dot: Option<Color32>,
+    full_width: bool,
+) -> egui::Response {
+    let w = if full_width { 150.0 } else { 0.0 };
+    let h = 32.0;
+    let fill = if active {
+        pal.control_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, pal.accent)
+    } else {
+        Stroke::NONE
+    };
+    let mut btn = egui::Button::new(
+        RichText::new(label)
+            .size(12.5)
+            .strong()
+            .color(if active { pal.accent } else { pal.text }),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(8));
+    if full_width {
+        btn = btn.min_size(Vec2::new(w, h));
+    } else {
+        btn = btn.min_size(Vec2::new(0.0, 28.0));
+    }
+    let resp = ui.add(btn);
+    if active && full_width {
+        let bar = Rect::from_min_max(
+            Pos2::new(resp.rect.left() + 2.0, resp.rect.top() + 6.0),
+            Pos2::new(resp.rect.left() + 5.0, resp.rect.bottom() - 6.0),
+        );
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(2), pal.accent);
+    }
+    if let Some(dot_col) = dot {
+        let center = Pos2::new(resp.rect.right() - 10.0, resp.rect.center().y);
+        ui.painter().circle_filled(center, 3.2, dot_col);
+    }
+    resp
+}
+
+fn sanitize_clip_label(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "Momen Trending (AI)".to_string();
+    }
+    let clipped: String = trimmed.chars().take(42).collect();
+    clipped.trim().to_string()
 }
