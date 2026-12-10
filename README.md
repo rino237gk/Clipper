@@ -12,6 +12,7 @@
 ![Media](https://img.shields.io/badge/Engine-yt--dlp%20%2B%20FFmpeg-22D3EE?style=flat-square)
 ![AI Caption](https://img.shields.io/badge/AI%20Caption-Whisper.cpp-8B5CF6?style=flat-square)
 ![AI Viral](https://img.shields.io/badge/AI%20Viral-Ollama%20%2F%20BYOK-10B981?style=flat-square)
+![Open Source](https://img.shields.io/badge/Open%20Source-Community-22C55E?style=flat-square)
 
 </div>
 
@@ -19,7 +20,7 @@
 
 ## Kenapa Clipper?
 
-- **Ringan & Native** — Dibangun dengan Rust (`eframe`/`egui`), bukan Electron. Buka cepat, hemat RAM, tanpa watermark, dan tanpa biaya langganan.
+- **Open Source, Ringan & Native** — Kode sumber terbuka dan gratis digunakan, dibangun dengan Rust (`eframe`/`egui`), bukan Electron. Buka cepat, hemat RAM, tanpa watermark, dan tanpa biaya langganan.
 - **Unduh & Render Super Cepat** — Mesin unduh paralel HTTP/1.1 ala *Prism* (`MP4 sidx` & `WebM Cues`) melewati pembatasan kecepatan single-stream YouTube, dipadukan dengan dekode & encode GPU adaptif serta render paralel hingga **4 klip/rasio sekaligus**.
 - **Alur Lengkap dari Link hingga Siap Posting** — Cari momen paling berpotensi viral lewat *Most Replayed* atau **AI Viral Finder**, render multi-rasio otomatis, lalu poles langsung di **Studio Editor ala CapCut** tanpa pindah aplikasi.
 - **100% Kendali Lokal & Privasi** — Pemotongan, rendering, auto caption `whisper.cpp`, hingga AI Lokal **Ollama** berjalan langsung di komputer Anda, atau hubungkan API key milik Anda sendiri (*BYOK*).
@@ -204,6 +205,26 @@ Clipper/
 - **Rekomendasi AI Viral Finder Terbaik**: Cek tab **FAQ** di dalam aplikasi untuk panduan pemilihan provider Cloud gratis/murah (seperti Gemini / Groq / OpenRouter) maupun model **Ollama** lokal yang paling pas untuk RAM/VRAM PC Anda.
 - **Video Gaming dengan Posisi Facecam Unik**: Di **Preview & Atur Rasio** atau di panel **`Klip & Foto`** Editor, pilih `9:16 Gaming Webcam` lalu pilih sudut webcam atau klik/geser langsung kotak kamera di layar preview untuk mengunci titik wajah streamer.
 - **Error Verifikasi Bot / Video Member YouTube**: Di menu **Setelan**, aktifkan **Cookies Browser** sesuai browser yang sudah login ke YouTube (mis. Chrome atau Edge).
+
+---
+
+## Open Source & Kontribusi
+
+**Clipper** dibagikan sebagai proyek **Open Source** agar komunitas dan kreator bebas menggunakan aplikasi ini, mempelajari kode sumbernya, melaporkan bug, memberi masukan fitur, maupun ikut mengembangkannya bersama.
+
+### Cara Berkontribusi
+
+1. **Fork** repository ini ke akun GitHub Anda.
+2. Buat branch baru untuk perubahan Anda (misalnya `feat/nama-fitur` atau `fix/nama-bug`).
+3. Lakukan perubahan dan pastikan seluruh unit test lolos dengan menjalankan:
+   ```powershell
+   cargo test
+   ```
+4. Buat **Pull Request** ke branch `main` dengan penjelasan singkat mengenai perubahan yang dibuat.
+
+### Mendukung Proyek
+- Menemukan bug atau punya ide fitur baru? Silakan buka **GitHub Issues**.
+- Merasa aplikasi ini terbantu untuk workflow konten Anda? Jangan lupa berikan **Star ⭐** di repository ini agar lebih banyak kreator lain menemukannya!
 
 ---
 
