@@ -2,37 +2,70 @@ use crate::ai_viral::{
     discover_provider_models, run_ai_viral_finder, test_ai_connection, AiConnectionTestResult,
     AiViralClip, AiViralResult,
 };
-use crate::config::{
-    AiProvider, AppConfig, AspectRatioMode, BrowserCookieSource, QualityPreset, SubtitleLang,
-    SubtitleMode, VideoEncoderPreference, ViralStylePreset, WebcamCorner, WhisperModelPreset,
+use crate::captions::{
+    sanitize_and_normalize_timed_words, srt_to_timed_words, transcribe_clip_with_whisper_cuts,
+    TimedWord,
 };
-use crate::gaming::{detect_webcam_uv_in_rgba, detect_webcam_uv_in_storyboard_sheet};
+use crate::config::{
+    AiProvider, AppConfig, AspectRatioMode, BrowserCookieSource, QualityPreset, SubtitleDisplayMode,
+    SubtitleLang, SubtitleMode, SubtitleStylePreset, VideoEncoderPreference, ViralStylePreset,
+    WebcamCorner, WhisperModelPreset,
+};
+use crate::editor::{
+    build_static_editor_ratio_vf, extract_audio_waveform, extract_single_frame_rgba,
+    extract_video_filmstrip, probe_video_dimensions, render_edited_clip,
+};
+use crate::gaming::{
+    analyze_gaming_webcam, detect_webcam_uv_in_rgba, detect_webcam_uv_in_storyboard_sheet,
+    format_gaming_sendcmd_script, GAMING_AUTO_WEBCAM_VF, GAMING_CAM_CMD_FILENAME,
+};
 use crate::local_ai::{
     check_ollama_status, curated_models_for_hardware, delete_ollama_model, detect_hardware_profile,
     install_ollama_and_pull_model, lookup_model_size_gb, shutdown_managed_ollama,
     HardwareProfile, LocalAiSetupProgress, OllamaStatus,
 };
-use crate::local_video::probe_local_video;
-use crate::podcast::{classify_rgba_region_layout, ShotLayout};
+use crate::local_video::{probe_local_video, FfmpegRunError};
+use crate::podcast::{
+    analyze_podcast_speakers, classify_rgba_region_layout, format_sendcmd_script, CAM_CMD_FILENAME,
+    PODCAST_AUTO_SPEAKER_VF, ShotLayout,
+};
 use crate::preview_player::{
-    PlaybackState, PreviewMediaSource, PreviewPlayer, PREVIEW_H, PREVIEW_W,
+    PlaybackState, PreviewMediaSource, PreviewPlayer, PORTRAIT_PREVIEW_H, PORTRAIT_PREVIEW_W,
+    PREVIEW_H, PREVIEW_W,
+};
+use crate::projects::{
+    delete_project, effective_timeline_duration, generate_clip_id, generate_project_id,
+    has_custom_video_cuts, list_projects, normalized_video_cuts, now_unix_secs, project_media_dir,
+    save_project_atomic, segments_from_timed_words, timeline_to_source_time, ClipProject,
+    EditableClip, ProjectStatus, SavedClipPart,
+};
+use crate::storage::{
+    clean_download_cache, clean_editor_media_cache, format_bytes_human, scan_storage_usage,
+    StorageBreakdown,
 };
 use crate::time_utils::{
     estimate_multi_ratio_render_secs, estimate_render_duration_secs, format_duration_range_id,
     format_timestamp, parse_timestamp,
 };
 use crate::tools::{
-    delete_file, detect_gpu_encoders, install_deno, install_ffmpeg, install_or_update_ytdlp,
-    install_whisper_ai, open_file_default, open_folder_in_explorer, play_completion_sound,
-    resolve_video_encoder, reveal_file_in_explorer, GpuEncoder, ToolInstallProgress, ToolStatus,
-    ToolsState,
+    compute_adaptive_parallel_render_limit, delete_file, detect_available_ram_mb,
+    detect_gpu_encoders, install_deno, install_ffmpeg, install_or_update_ytdlp, install_whisper_ai,
+    open_file_default, open_folder_in_explorer, play_completion_sound, resolve_video_encoder,
+    reveal_file_in_explorer, GpuEncoder, ToolInstallProgress, ToolStatus, ToolsState,
 };
 use crate::ui::assets::{icon_image, UiAssets};
+use crate::ui::editor_view::{
+    EditorAction, EditorInspectorTab, EditorViewState, TimelineSelection,
+};
 use crate::ui::timeline::{range_timeline, ScrubHandle};
 use crate::ui::{
     apply_theme, brand_logo, card_frame, lime_button, lime_icon_button, nav_rail_item, pill_frame,
-    secondary_button, secondary_icon_button, step_circle, toggle_switch, Palette, STATUS_AMBER,
-    STATUS_CYAN, STATUS_GREEN, STATUS_RED,
+    secondary_button, secondary_icon_button, step_circle, toggle_switch, vector_icon_button,
+    MediaIcon, Palette, STATUS_AMBER, STATUS_CYAN, STATUS_GREEN, STATUS_RED,
+};
+use crate::updater::{
+    check_for_app_update, download_update_binary, launch_update_installer_and_prepare_exit,
+    UpdateInfo, APP_VERSION,
 };
 use crate::ytdlp::{
     expand_playlist_or_urls, extract_viral_moments, extract_viral_recommendations,
@@ -59,8 +92,34 @@ enum ActiveTab {
     Home,
     Queue,
     Results,
+    Projects,
+    Editor,
     Logs,
     Faq,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ProjectFilter {
+    #[default]
+    All,
+    Draft,
+    Rendered,
+}
+
+impl ProjectFilter {
+    const ALL: [ProjectFilter; 3] = [
+        ProjectFilter::All,
+        ProjectFilter::Draft,
+        ProjectFilter::Rendered,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ProjectFilter::All => "Semua",
+            ProjectFilter::Draft => "Draft",
+            ProjectFilter::Rendered => "Selesai Dirender",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,6 +158,7 @@ enum SettingsTab {
     Tools,
     AiViral,
     RenderCaption,
+    Storage,
     General,
 }
 
@@ -222,6 +282,44 @@ enum BgMsg {
         model: String,
         result: Result<OllamaStatus, String>,
     },
+    EditorWaveformLoaded {
+        clip_id: String,
+        bins: Result<Vec<f32>, String>,
+    },
+    EditorFilmstripLoaded {
+        clip_id: String,
+        frames: Result<Vec<(Vec<u8>, [usize; 2])>, String>,
+    },
+    EditorStillFrameLoaded(Result<(Vec<u8>, [usize; 2]), String>),
+    EditorWhisperProgress {
+        percent: Option<f32>,
+        status: String,
+    },
+    EditorWhisperLog(String),
+    EditorWhisperFinished {
+        clip_id: String,
+        result: Result<Vec<TimedWord>, String>,
+    },
+    EditorRatioFilterReady {
+        clip_id: String,
+        ratio: AspectRatioMode,
+        webcam_corner: WebcamCorner,
+        vf_base: Option<String>,
+        sendcmd_work_dir: Option<PathBuf>,
+        notice: String,
+    },
+    EditorExportProgress {
+        percent: Option<f32>,
+        status: String,
+    },
+    EditorExportFinished(Result<(PathBuf, Option<PathBuf>), String>),
+    StorageScanned(StorageBreakdown),
+    UpdateChecked(Result<Option<UpdateInfo>, String>),
+    UpdateDownloadProgress {
+        percent: Option<f32>,
+        status: String,
+    },
+    UpdateDownloadReady(Result<PathBuf, String>),
 }
 
 pub struct ClipperApp {
@@ -323,6 +421,23 @@ pub struct ClipperApp {
     ollama_setup_error: Option<String>,
     ollama_setup_cancel_tx: Option<oneshot::Sender<()>>,
     deleting_ollama_model: Option<String>,
+    projects: Vec<ClipProject>,
+    active_project_id: Option<String>,
+    project_filter: ProjectFilter,
+    project_search: String,
+    pending_delete_project: Option<String>,
+    project_feedback: Option<(bool, String)>,
+    editor: EditorViewState,
+    storage_breakdown: Option<StorageBreakdown>,
+    scanning_storage: bool,
+    storage_feedback: Option<String>,
+    checking_update: bool,
+    available_update: Option<UpdateInfo>,
+    downloading_update: bool,
+    update_progress_pct: Option<f32>,
+    update_status_text: String,
+    update_error: Option<String>,
+    last_update_check_done: bool,
 }
 
 impl ClipperApp {
@@ -332,6 +447,7 @@ impl ClipperApp {
         let tools = ToolsState::detect(&config);
         let assets = UiAssets::load(&cc.egui_ctx);
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+        let projects = list_projects();
 
         let mut app = Self {
             rt,
@@ -427,9 +543,29 @@ impl ClipperApp {
             ollama_setup_error: None,
             ollama_setup_cancel_tx: None,
             deleting_ollama_model: None,
+            projects,
+            active_project_id: None,
+            project_filter: ProjectFilter::All,
+            project_search: String::new(),
+            pending_delete_project: None,
+            project_feedback: None,
+            editor: EditorViewState::new(),
+            storage_breakdown: None,
+            scanning_storage: false,
+            storage_feedback: None,
+            checking_update: false,
+            available_update: None,
+            downloading_update: false,
+            update_progress_pct: None,
+            update_status_text: String::new(),
+            update_error: None,
+            last_update_check_done: false,
         };
         app.refresh_results_cache();
         app.start_probe_gpu_encoders(&cc.egui_ctx);
+        if app.config.auto_check_updates {
+            app.start_check_for_update(&cc.egui_ctx);
+        }
         app
     }
 
@@ -473,6 +609,7 @@ impl ClipperApp {
         self.show_expanded_preview_modal = false;
         self.fetch_error = None;
         self.download_status = DownloadStatus::Idle;
+        self.active_project_id = None;
         let default_end = if info.duration > 0.0 {
             info.duration.min(30.0)
         } else {
@@ -807,6 +944,9 @@ impl ClipperApp {
                         };
                         self.push_log(msg);
                     }
+                    DownloadEvent::ClipEditableReady(clip) => {
+                        self.register_rendered_clip_into_project(*clip);
+                    }
                     DownloadEvent::AllFinished {
                         saved_count,
                         output_dir,
@@ -1100,6 +1240,272 @@ impl ClipperApp {
                         }
                     }
                 }
+                BgMsg::EditorWaveformLoaded { clip_id, bins } => {
+                    self.editor.loading_waveform = false;
+                    if self
+                        .editor
+                        .active_clip()
+                        .is_some_and(|c| c.id == clip_id)
+                    {
+                        if let Ok(peaks) = bins {
+                            self.editor.waveform_clip_id = Some(clip_id);
+                            self.editor.waveform_bins = peaks;
+                        }
+                    }
+                }
+                BgMsg::EditorFilmstripLoaded { clip_id, frames } => {
+                    self.editor.loading_filmstrip = false;
+                    if self
+                        .editor
+                        .active_clip()
+                        .is_some_and(|c| c.id == clip_id)
+                    {
+                        if let Ok(rgba_frames) = frames {
+                            self.editor.filmstrip_clip_id = Some(clip_id.clone());
+                            self.editor.filmstrip_textures = rgba_frames
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (bytes, size))| {
+                                    let img = egui::ColorImage::from_rgba_unmultiplied(size, &bytes);
+                                    ctx.load_texture(
+                                        format!("ed_film_{clip_id}_{i}"),
+                                        img,
+                                        egui::TextureOptions::LINEAR,
+                                    )
+                                })
+                                .collect();
+                        }
+                    }
+                }
+                BgMsg::EditorStillFrameLoaded(res) => {
+                    self.editor.loading_still_frame = false;
+                    if let Ok((bytes, size)) = res {
+                        self.editor.frame_dims = size;
+                        let img = egui::ColorImage::from_rgba_unmultiplied(size, &bytes);
+                        if let Some(tex) = &mut self.editor.frame_tex {
+                            tex.set(img, egui::TextureOptions::LINEAR);
+                        } else {
+                            self.editor.frame_tex = Some(ctx.load_texture(
+                                "editor_preview_frame",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+                    }
+                }
+                BgMsg::EditorWhisperProgress { percent, status } => {
+                    if let Some(p) = percent {
+                        self.editor.whisper_progress_pct = Some(p);
+                    }
+                    self.editor.whisper_status = status;
+                }
+                BgMsg::EditorWhisperLog(line) => {
+                    self.push_log(line);
+                }
+                BgMsg::EditorWhisperFinished { clip_id, result } => {
+                    self.editor.transcribing_whisper = false;
+                    match result {
+                        Ok(words) => {
+                            if words.is_empty() {
+                                self.editor.whisper_progress_pct = None;
+                                self.editor.whisper_status.clear();
+                                self.editor.whisper_error = Some(
+                                    "Tidak ada ucapan terdeteksi di audio klip ini. Coba ubah bahasa atau cek apakah audio aktif."
+                                        .to_string(),
+                                );
+                            } else {
+                                self.editor.whisper_error = None;
+                                self.editor.whisper_progress_pct = Some(100.0);
+                                let clip_matches = self
+                                    .editor
+                                    .active_clip()
+                                    .is_some_and(|c| c.id == clip_id);
+                                let mut created_count = 0_usize;
+                                if clip_matches {
+                                    self.editor.push_undo_snapshot();
+                                    if let Some(clip) = self.editor.active_clip_mut() {
+                                        let eff_dur = effective_timeline_duration(clip);
+                                        let clamped: Vec<TimedWord> = words
+                                            .into_iter()
+                                            .filter(|w| w.start < eff_dur - 0.02)
+                                            .map(|mut w| {
+                                                w.start = w.start.max(0.0);
+                                                w.end = w.end.min(eff_dur).max((w.start + 0.05).min(eff_dur));
+                                                w
+                                            })
+                                            .collect();
+                                        let normalized = sanitize_and_normalize_timed_words(clamped);
+                                        let new_segs = segments_from_timed_words(&normalized);
+                                        created_count = new_segs.len();
+                                        clip.segments = new_segs;
+                                    }
+                                    self.editor.selected_seg_idx =
+                                        (created_count > 0).then_some(0);
+                                    if created_count > 0 {
+                                        self.editor.timeline_selection =
+                                            TimelineSelection::Caption(0);
+                                        self.editor.inspector_tab = EditorInspectorTab::Text;
+                                    } else {
+                                        self.editor.timeline_selection = TimelineSelection::None;
+                                    }
+                                    self.editor.mark_dirty();
+                                }
+                                self.editor.whisper_status = format!(
+                                    "✓ {created_count} segmen Auto Caption berhasil dibuat!"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.editor.whisper_error = Some(err);
+                            self.editor.whisper_status.clear();
+                        }
+                    }
+                }
+                BgMsg::EditorRatioFilterReady {
+                    clip_id,
+                    ratio,
+                    webcam_corner,
+                    vf_base,
+                    sendcmd_work_dir,
+                    notice,
+                } => {
+                    self.editor.analyzing_ratio = false;
+                    self.editor.ratio_status.clear();
+                    let playhead = self.editor.playhead_sec;
+                    let refresh_target = if let Some(clip) = self.editor.active_clip_mut() {
+                        if clip.id == clip_id
+                            && clip.aspect_ratio == ratio
+                            && clip.webcam_corner == webcam_corner
+                        {
+                            clip.vf_base = vf_base.clone();
+                            clip.sendcmd_work_dir = sendcmd_work_dir.clone();
+                            let cuts = normalized_video_cuts(clip);
+                            let src_t = timeline_to_source_time(&cuts, playhead)
+                                .map(|(_, s, _, _)| s)
+                                .unwrap_or(playhead);
+                            Some((
+                                clip.base_video_path.clone(),
+                                src_t,
+                                ratio.is_vertical(),
+                                vf_base,
+                                sendcmd_work_dir,
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((path, src_t, is_vert, vf, wd)) = refresh_target {
+                        self.editor.stop_playback();
+                        self.editor.frame_tex = None;
+                        self.editor.filmstrip_clip_id = None;
+                        self.editor.filmstrip_textures.clear();
+                        self.editor.photo_import_notice = Some((true, notice));
+                        self.editor.mark_dirty();
+                        let (pw, ph) = if is_vert {
+                            (PORTRAIT_PREVIEW_W, PORTRAIT_PREVIEW_H)
+                        } else {
+                            (PREVIEW_W, PREVIEW_H)
+                        };
+                        self.start_editor_still_frame(ctx, path, src_t, pw, ph, vf, wd);
+                        self.trigger_editor_media_load(ctx);
+                    }
+                }
+                BgMsg::EditorExportProgress { percent, status } => {
+                    if let Some(p) = percent {
+                        self.editor.export_progress_pct = Some(p);
+                    }
+                    self.editor.export_status_text = status;
+                }
+                BgMsg::EditorExportFinished(res) => {
+                    self.editor.rendering_export = false;
+                    self.editor.export_cancel_tx = None;
+                    match res {
+                        Ok((out_path, copied_path)) => {
+                            self.editor.export_error = None;
+                            self.editor.export_progress_pct = Some(100.0);
+                            self.editor.export_status_text = "✓ Render selesai!".to_string();
+                            self.editor.last_exported_path = Some(out_path.clone());
+                            self.editor.last_copied_export_path = copied_path.clone();
+                            if let Some(clip) = self.editor.active_clip_mut() {
+                                clip.rendered_video_path = Some(out_path.clone());
+                                clip.is_rendered = true;
+                                if let Some(cp) = copied_path {
+                                    clip.exported_paths.push(cp);
+                                }
+                            }
+                            if let Some(ref mut prj) = self.editor.project {
+                                prj.status = ProjectStatus::Rendered;
+                                prj.updated_at_unix = now_unix_secs();
+                            }
+                            self.editor.mark_dirty();
+                            self.tick_editor_autosave(true);
+                            self.refresh_results_cache();
+                            if self.config.notify_sound {
+                                play_completion_sound();
+                            }
+                        }
+                        Err(err) => {
+                            self.editor.export_progress_pct = None;
+                            if err.contains("dibatalkan") {
+                                self.editor.export_status_text = "Ekspor dibatalkan.".to_string();
+                                self.editor.export_error = None;
+                            } else {
+                                self.editor.export_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BgMsg::StorageScanned(breakdown) => {
+                    self.scanning_storage = false;
+                    self.storage_breakdown = Some(breakdown);
+                }
+                BgMsg::UpdateChecked(res) => {
+                    self.checking_update = false;
+                    self.last_update_check_done = true;
+                    match res {
+                        Ok(Some(info)) => {
+                            self.update_error = None;
+                            self.available_update = Some(info);
+                        }
+                        Ok(None) => {
+                            self.update_error = None;
+                            self.available_update = None;
+                        }
+                        Err(err) => {
+                            self.update_error = Some(err);
+                        }
+                    }
+                }
+                BgMsg::UpdateDownloadProgress { percent, status } => {
+                    if let Some(p) = percent {
+                        self.update_progress_pct = Some(p);
+                    }
+                    self.update_status_text = status;
+                }
+                BgMsg::UpdateDownloadReady(res) => {
+                    self.downloading_update = false;
+                    match res {
+                        Ok(staged_exe) => {
+                            self.update_error = None;
+                            match launch_update_installer_and_prepare_exit(&staged_exe) {
+                                Ok(()) => {
+                                    self.update_status_text =
+                                        "Memulai ulang Clipper dengan versi terbaru...".to_string();
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
+                                Err(err) => {
+                                    self.update_error = Some(err);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.update_progress_pct = None;
+                            self.update_error = Some(err);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1129,9 +1535,802 @@ impl ClipperApp {
         self.scrub_preview = None;
         self.clips.clear();
         self.selected_clip_idx = 0;
+        self.active_project_id = None;
         self.time_input_error = None;
         self.download_status = DownloadStatus::Idle;
         self.active_tab = ActiveTab::Home;
+    }
+
+    fn reload_projects(&mut self) {
+        self.projects = list_projects();
+    }
+
+    fn upsert_current_draft_project(&mut self, keep_rendered_status: bool) -> Option<String> {
+        let video = self.video.as_ref()?;
+        let pid = self
+            .active_project_id
+            .clone()
+            .unwrap_or_else(generate_project_id);
+        self.active_project_id = Some(pid.clone());
+
+        let now = now_unix_secs();
+        let parts: Vec<SavedClipPart> = self
+            .clips
+            .iter()
+            .map(|c| SavedClipPart {
+                label: c.label.clone(),
+                start_sec: c.start_sec,
+                end_sec: c.end_sec,
+            })
+            .collect();
+
+        let existing = self.projects.iter().find(|p| p.id == pid).cloned();
+        let mut prj = existing.unwrap_or_else(|| ClipProject {
+            id: pid.clone(),
+            title: video.title.clone(),
+            status: ProjectStatus::Draft,
+            created_at_unix: now,
+            updated_at_unix: now,
+            source_url: video.url.clone(),
+            source_is_local: matches!(video.source, VideoSource::LocalFile(_)),
+            source_duration_sec: video.duration,
+            clip_parts: parts.clone(),
+            clips: Vec::new(),
+        });
+
+        prj.title = video.title.clone();
+        prj.updated_at_unix = now;
+        prj.source_url = video.url.clone();
+        prj.source_is_local = matches!(video.source, VideoSource::LocalFile(_));
+        prj.source_duration_sec = video.duration;
+        prj.clip_parts = parts;
+        if !keep_rendered_status && prj.clips.is_empty() {
+            prj.status = ProjectStatus::Draft;
+        }
+
+        if let Err(err) = save_project_atomic(&prj) {
+            self.project_feedback = Some((false, err));
+            return None;
+        }
+
+        if let Some(slot) = self.projects.iter_mut().find(|p| p.id == prj.id) {
+            *slot = prj;
+        } else {
+            self.projects.insert(0, prj);
+        }
+        self.projects
+            .sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+        Some(pid)
+    }
+
+    fn register_rendered_clip_into_project(&mut self, clip: EditableClip) {
+        let pid = self
+            .active_project_id
+            .clone()
+            .unwrap_or_else(generate_project_id);
+        self.active_project_id = Some(pid.clone());
+        let now = now_unix_secs();
+
+        if let Some(prj) = self.projects.iter_mut().find(|p| p.id == pid) {
+            prj.status = ProjectStatus::Rendered;
+            prj.updated_at_unix = now;
+            if let Some(pos) = prj
+                .clips
+                .iter()
+                .position(|c| c.label == clip.label && c.aspect_ratio == clip.aspect_ratio)
+            {
+                prj.clips[pos] = clip;
+            } else {
+                prj.clips.push(clip);
+            }
+            let _ = save_project_atomic(prj);
+        } else {
+            let title = self
+                .video
+                .as_ref()
+                .map(|v| v.title.clone())
+                .unwrap_or_else(|| clip.label.clone());
+            let prj = ClipProject {
+                id: pid,
+                title,
+                status: ProjectStatus::Rendered,
+                created_at_unix: now,
+                updated_at_unix: now,
+                source_url: self
+                    .video
+                    .as_ref()
+                    .map(|v| v.url.clone())
+                    .unwrap_or_default(),
+                source_is_local: self
+                    .video
+                    .as_ref()
+                    .is_some_and(|v| matches!(v.source, VideoSource::LocalFile(_))),
+                source_duration_sec: self.video.as_ref().map(|v| v.duration).unwrap_or(0.0),
+                clip_parts: self
+                    .clips
+                    .iter()
+                    .map(|c| SavedClipPart {
+                        label: c.label.clone(),
+                        start_sec: c.start_sec,
+                        end_sec: c.end_sec,
+                    })
+                    .collect(),
+                clips: vec![clip],
+            };
+            let _ = save_project_atomic(&prj);
+            self.projects.insert(0, prj);
+        }
+        self.projects
+            .sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+    }
+
+    fn open_project_in_editor(
+        &mut self,
+        ctx: &egui::Context,
+        prj: ClipProject,
+        clip_idx: usize,
+    ) {
+        self.stop_preview_playback();
+        self.tick_editor_autosave(true);
+        self.editor.load_project(prj, clip_idx);
+        self.active_tab = ActiveTab::Editor;
+        self.trigger_editor_media_load(ctx);
+    }
+
+    fn open_video_file_in_editor(&mut self, ctx: &egui::Context, path: PathBuf) {
+        for prj in &self.projects {
+            if let Some((idx, _)) = prj.clips.iter().enumerate().find(|(_, c)| {
+                c.rendered_video_path.as_ref() == Some(&path) || c.base_video_path == path
+            }) {
+                self.open_project_in_editor(ctx, prj.clone(), idx);
+                return;
+            }
+        }
+
+        let ff_opt = self.tools.ffmpeg.path.clone();
+        let tools_snap = self.tools.clone();
+        let default_style = self.config.subtitle_style.clone();
+        let path_clone = path.clone();
+
+        let (dur, src_w, src_h) = match self.rt.block_on(probe_local_video(path.clone(), &tools_snap)) {
+            Ok((info, _)) => {
+                let d = info.duration.max(1.0);
+                let _ = info;
+                let (w, h) = ff_opt
+                    .as_deref()
+                    .and_then(|ff| probe_video_dimensions(ff, &path))
+                    .unwrap_or((1920, 1080));
+                (d, w, h)
+            }
+            Err(_) => (30.0, 1920, 1080),
+        };
+        let is_vert = src_h > src_w;
+
+        // Load sibling .srt file automatically if present
+        let sibling_srt = path_clone.with_extension("srt");
+        let segments = if sibling_srt.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&sibling_srt) {
+                segments_from_timed_words(&srt_to_timed_words(&raw))
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let title = path_clone
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Klip Lokal")
+            .to_string();
+        let now = now_unix_secs();
+        let clip = EditableClip {
+            id: generate_clip_id(),
+            label: title.clone(),
+            base_video_path: path_clone.clone(),
+            rendered_video_path: Some(path_clone.clone()),
+            aspect_ratio: if is_vert {
+                AspectRatioMode::VerticalCrop
+            } else {
+                AspectRatioMode::Original
+            },
+            webcam_corner: self.config.webcam_corner,
+            vf_base: None,
+            sendcmd_work_dir: None,
+            duration_sec: dur,
+            width: src_w,
+            height: src_h,
+            source_width: src_w,
+            source_height: src_h,
+            segments,
+            subtitle_style: default_style,
+            video_cuts: Vec::new(),
+            photo_overlays: Vec::new(),
+            exported_paths: Vec::new(),
+            is_rendered: true,
+            updated_at_unix: now,
+        };
+        let prj = ClipProject {
+            id: generate_project_id(),
+            title,
+            status: ProjectStatus::Rendered,
+            created_at_unix: now,
+            updated_at_unix: now,
+            source_url: path_clone.display().to_string(),
+            source_is_local: true,
+            source_duration_sec: dur,
+            clip_parts: Vec::new(),
+            clips: vec![clip],
+        };
+        let _ = save_project_atomic(&prj);
+        self.reload_projects();
+        self.open_project_in_editor(ctx, prj, 0);
+    }
+
+    fn trigger_editor_media_load(&mut self, ctx: &egui::Context) {
+        let Some(ff) = self.tools.ffmpeg.path.clone() else {
+            return;
+        };
+        let Some(clip) = self.editor.active_clip().cloned() else {
+            return;
+        };
+        if !clip.base_video_path.is_file() {
+            return;
+        }
+
+        let clip_id = clip.id.clone();
+        let is_vert = clip.aspect_ratio.is_vertical();
+        let (pw, ph) = if is_vert {
+            (PORTRAIT_PREVIEW_W, PORTRAIT_PREVIEW_H)
+        } else {
+            (PREVIEW_W, PREVIEW_H)
+        };
+
+        if self.editor.waveform_clip_id.as_deref() != Some(&clip_id) && !self.editor.loading_waveform {
+            self.editor.loading_waveform = true;
+            let ff_c = ff.clone();
+            let path_c = clip.base_video_path.clone();
+            let cid = clip_id.clone();
+            let tx = self.bg_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let bins = extract_audio_waveform(&ff_c, &path_c, 220).await;
+                let _ = tx.send(BgMsg::EditorWaveformLoaded { clip_id: cid, bins });
+                ctx_c.request_repaint();
+            });
+        }
+
+        if self.editor.filmstrip_clip_id.as_deref() != Some(&clip_id)
+            && !self.editor.loading_filmstrip
+        {
+            self.editor.loading_filmstrip = true;
+            let ff_c = ff.clone();
+            let path_c = clip.base_video_path.clone();
+            let cid = clip_id.clone();
+            let dur = clip.duration_sec;
+            let vf = clip.vf_base.clone();
+            let wd = clip.sendcmd_work_dir.clone();
+            let tx = self.bg_tx.clone();
+            let ctx_c = ctx.clone();
+            self.rt.spawn(async move {
+                let frames = extract_video_filmstrip(
+                    &ff_c,
+                    &path_c,
+                    dur,
+                    12,
+                    is_vert,
+                    vf.as_deref(),
+                    wd.as_deref(),
+                )
+                .await;
+                let _ = tx.send(BgMsg::EditorFilmstripLoaded { clip_id: cid, frames });
+                ctx_c.request_repaint();
+            });
+        }
+
+        if self.editor.frame_tex.is_none() && !self.editor.loading_still_frame {
+            self.start_editor_still_frame(
+                ctx,
+                clip.base_video_path,
+                self.editor.playhead_sec,
+                pw,
+                ph,
+                clip.vf_base,
+                clip.sendcmd_work_dir,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_editor_still_frame(
+        &mut self,
+        ctx: &egui::Context,
+        video_path: PathBuf,
+        time_sec: f64,
+        w: usize,
+        h: usize,
+        vf_base: Option<String>,
+        work_dir: Option<PathBuf>,
+    ) {
+        let Some(ff) = self.tools.ffmpeg.path.clone() else {
+            return;
+        };
+        self.editor.loading_still_frame = true;
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = extract_single_frame_rgba(
+                &ff,
+                &video_path,
+                time_sec,
+                w,
+                h,
+                vf_base.as_deref(),
+                work_dir.as_deref(),
+            )
+            .await;
+            let _ = tx.send(BgMsg::EditorStillFrameLoaded(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn tick_editor_autosave(&mut self, force: bool) {
+        let Some(dirty_at) = self.editor.dirty_since else {
+            return;
+        };
+        if !force && dirty_at.elapsed() < Duration::from_millis(1200) {
+            return;
+        }
+        if let Some(ref prj) = self.editor.project {
+            match save_project_atomic(prj) {
+                Ok(_) => {
+                    self.editor.dirty_since = None;
+                    self.editor.last_autosaved_at = Some(Instant::now());
+                    self.editor.autosave_error = None;
+                    if let Some(slot) = self.projects.iter_mut().find(|p| p.id == prj.id) {
+                        *slot = prj.clone();
+                    } else {
+                        self.projects.insert(0, prj.clone());
+                    }
+                    self.projects
+                        .sort_by(|a, b| b.updated_at_unix.cmp(&a.updated_at_unix));
+                }
+                Err(err) => {
+                    self.editor.autosave_error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn start_editor_whisper(
+        &mut self,
+        ctx: &egui::Context,
+        clip_id: String,
+        video_path: PathBuf,
+        lang: SubtitleLang,
+    ) {
+        let (Some(ff), Some(w_bin), Some(w_model)) = (
+            self.tools.ffmpeg.path.clone(),
+            self.tools.whisper.path.clone(),
+            self.tools.whisper_model.path.clone(),
+        ) else {
+            self.editor.whisper_error = Some("Whisper AI belum terpasang.".to_string());
+            return;
+        };
+        self.editor.transcribing_whisper = true;
+        self.editor.whisper_error = None;
+        self.editor.whisper_progress_pct = Some(0.0);
+        self.editor.whisper_status = "Mengekstrak audio klip...".to_string();
+
+        let (dur, cut_ranges) = if let Some(clip) = self.editor.active_clip() {
+            let cuts = if has_custom_video_cuts(clip) {
+                Some(
+                    normalized_video_cuts(clip)
+                        .into_iter()
+                        .map(|c| (c.src_start, c.src_end))
+                        .collect::<Vec<(f64, f64)>>(),
+                )
+            } else {
+                None
+            };
+            (Some(effective_timeline_duration(clip)), cuts)
+        } else {
+            (None, None)
+        };
+
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+
+        self.rt.spawn(async move {
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let work_dir = std::env::temp_dir().join(format!(
+                "clipper_ed_wh_{}_{}",
+                std::process::id(),
+                ts_ms
+            ));
+            let _ = std::fs::create_dir_all(&work_dir);
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+            let tx_ev = tx.clone();
+            let ctx_ev = ctx_c.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    match ev {
+                        DownloadEvent::Progress { percent, label, .. } => {
+                            let _ = tx_ev.send(BgMsg::EditorWhisperProgress {
+                                percent,
+                                status: label,
+                            });
+                            ctx_ev.request_repaint();
+                        }
+                        DownloadEvent::Log(line) => {
+                            let _ = tx_ev.send(BgMsg::EditorWhisperLog(line));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let (_c_tx, mut c_rx) = oneshot::channel();
+            let res = transcribe_clip_with_whisper_cuts(
+                &ff,
+                &w_bin,
+                &w_model,
+                &video_path,
+                None,
+                cut_ranges.as_deref(),
+                &work_dir,
+                lang,
+                dur,
+                0,
+                1,
+                "Editor Caption",
+                &ev_tx,
+                &mut c_rx,
+            )
+            .await;
+            drop(ev_tx);
+            let _ = fwd.await;
+            let _ = std::fs::remove_dir_all(&work_dir);
+
+            let mapped = match res {
+                Ok(words) => Ok(words),
+                Err(FfmpegRunError::Cancelled) => Err("Transkrip dibatalkan.".to_string()),
+                Err(FfmpegRunError::Failed(e)) => Err(e),
+            };
+            let _ = tx.send(BgMsg::EditorWhisperFinished {
+                clip_id,
+                result: mapped,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn apply_editor_aspect_ratio(
+        &mut self,
+        ctx: &egui::Context,
+        clip_id: String,
+        ratio: AspectRatioMode,
+        webcam_corner: WebcamCorner,
+    ) {
+        let Some(ff) = self.tools.ffmpeg.path.clone() else {
+            self.editor.photo_import_notice = Some((false, "ffmpeg tidak ditemukan.".to_string()));
+            return;
+        };
+        let Some(clip_snap) = self.editor.active_clip().cloned() else {
+            return;
+        };
+        if clip_snap.id != clip_id || !clip_snap.base_video_path.is_file() {
+            return;
+        }
+
+        self.editor.stop_playback();
+        self.editor.push_undo_snapshot();
+
+        let (src_w, src_h) = if clip_snap.source_width > 0 && clip_snap.source_height > 0 {
+            (clip_snap.source_width, clip_snap.source_height)
+        } else {
+            probe_video_dimensions(&ff, &clip_snap.base_video_path)
+                .unwrap_or((clip_snap.width.max(320), clip_snap.height.max(240)))
+        };
+        let src_is_vertical = src_h > src_w && src_h > 0;
+        let is_dynamic = ratio.uses_dynamic_filter(webcam_corner);
+        let static_vf = if is_dynamic {
+            if ratio == AspectRatioMode::PodcastAutoSpeaker {
+                AspectRatioMode::VerticalCrop.ffmpeg_vf()
+            } else {
+                AspectRatioMode::GamingWebcam.ffmpeg_vf_with_webcam(WebcamCorner::BottomLeft)
+            }
+        } else {
+            build_static_editor_ratio_vf(ratio, webcam_corner, src_is_vertical)
+        };
+
+        let is_vert = ratio.is_vertical();
+        let (pw, ph) = if is_vert {
+            (PORTRAIT_PREVIEW_W, PORTRAIT_PREVIEW_H)
+        } else {
+            (PREVIEW_W, PREVIEW_H)
+        };
+        let mut src_t = self.editor.playhead_sec;
+        if let Some(clip) = self.editor.active_clip_mut() {
+            clip.aspect_ratio = ratio;
+            clip.webcam_corner = webcam_corner;
+            clip.source_width = src_w;
+            clip.source_height = src_h;
+            clip.width = if is_vert { 1080 } else { 1920 };
+            clip.height = if is_vert { 1920 } else { 1080 };
+            clip.vf_base = static_vf.clone();
+            clip.sendcmd_work_dir = None;
+            let cuts = normalized_video_cuts(clip);
+            src_t = timeline_to_source_time(&cuts, self.editor.playhead_sec)
+                .map(|(_, s, _, _)| s)
+                .unwrap_or(self.editor.playhead_sec);
+        }
+
+        self.editor.frame_dims = [pw, ph];
+        self.editor.frame_tex = None;
+        self.editor.filmstrip_clip_id = None;
+        self.editor.filmstrip_textures.clear();
+
+        if !is_dynamic {
+            self.editor.analyzing_ratio = false;
+            self.editor.ratio_status.clear();
+            self.editor.photo_import_notice =
+                Some((true, format!("Rasio diubah ke {}.", ratio.label())));
+            self.editor.mark_dirty();
+            self.start_editor_still_frame(
+                ctx,
+                clip_snap.base_video_path,
+                src_t,
+                pw,
+                ph,
+                static_vf,
+                None,
+            );
+            self.trigger_editor_media_load(ctx);
+            return;
+        }
+
+        self.editor.analyzing_ratio = true;
+        self.editor.ratio_status = format!("Menganalisis {}...", ratio.label());
+        self.editor.mark_dirty();
+
+        self.start_editor_still_frame(
+            ctx,
+            clip_snap.base_video_path.clone(),
+            src_t,
+            pw,
+            ph,
+            static_vf,
+            None,
+        );
+        self.trigger_editor_media_load(ctx);
+
+        let work_dir = self
+            .editor
+            .project
+            .as_ref()
+            .and_then(|p| project_media_dir(&p.id))
+            .unwrap_or_else(|| std::env::temp_dir().join(format!("clipper_ed_cam_{clip_id}")));
+        let base_path = clip_snap.base_video_path;
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+
+        self.rt.spawn(async move {
+            let _ = std::fs::create_dir_all(&work_dir);
+            let (vf_base, sendcmd_work_dir, notice) =
+                if ratio == AspectRatioMode::PodcastAutoSpeaker {
+                    match analyze_podcast_speakers(&ff, &base_path, None).await {
+                        Ok(cuts)
+                            if std::fs::write(
+                                work_dir.join(CAM_CMD_FILENAME),
+                                format_sendcmd_script(&cuts),
+                            )
+                            .is_ok() =>
+                        {
+                            (
+                                Some(PODCAST_AUTO_SPEAKER_VF.to_string()),
+                                Some(work_dir.clone()),
+                                format!(
+                                    "Rasio diubah ke {} ({} perpindahan kamera).",
+                                    ratio.label(),
+                                    cuts.len()
+                                ),
+                            )
+                        }
+                        _ => (
+                            AspectRatioMode::VerticalCrop.ffmpeg_vf(),
+                            None,
+                            format!("Auto-kamera fallback ke Crop Tengah ({}).", ratio.label()),
+                        ),
+                    }
+                } else {
+                    match analyze_gaming_webcam(&ff, &base_path, None).await {
+                        Ok(keys)
+                            if std::fs::write(
+                                work_dir.join(GAMING_CAM_CMD_FILENAME),
+                                format_gaming_sendcmd_script(&keys),
+                            )
+                            .is_ok() =>
+                        {
+                            (
+                                Some(GAMING_AUTO_WEBCAM_VF.to_string()),
+                                Some(work_dir.clone()),
+                                format!(
+                                    "Webcam Gaming AutoFace siap ({} keyframe).",
+                                    keys.len()
+                                ),
+                            )
+                        }
+                        _ => (
+                            AspectRatioMode::GamingWebcam
+                                .ffmpeg_vf_with_webcam(WebcamCorner::BottomLeft),
+                            None,
+                            "AutoFace tidak menemukan wajah, memakai sudut Kiri Bawah."
+                                .to_string(),
+                        ),
+                    }
+                };
+
+            let _ = tx.send(BgMsg::EditorRatioFilterReady {
+                clip_id,
+                ratio,
+                webcam_corner,
+                vf_base,
+                sendcmd_work_dir,
+                notice,
+            });
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_editor_export(
+        &mut self,
+        ctx: &egui::Context,
+        clip: EditableClip,
+        desired_stem: String,
+    ) {
+        let Some(ff) = self.tools.ffmpeg.path.clone() else {
+            self.editor.export_error = Some("ffmpeg tidak ditemukan.".to_string());
+            return;
+        };
+        if self.editor.rendering_export {
+            return;
+        }
+        self.tick_editor_autosave(true);
+        self.editor.stop_playback();
+        self.editor.rendering_export = true;
+        self.editor.export_error = None;
+        self.editor.export_progress_pct = Some(0.0);
+        self.editor.export_status_text = "Memulai render ekspor...".to_string();
+
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        self.editor.export_cancel_tx = Some(cancel_tx);
+
+        let out_dir = self.config.download_dir.clone();
+        let custom_export = if self.config.copy_to_export_dir {
+            self.config.custom_export_dir.clone()
+        } else {
+            None
+        };
+        let encoder = self.active_encoder();
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+
+        self.rt.spawn(async move {
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<DownloadEvent>();
+            let tx_ev = tx.clone();
+            let ctx_ev = ctx_c.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(ev) = ev_rx.recv().await {
+                    if let DownloadEvent::Progress {
+                        percent,
+                        speed,
+                        eta,
+                        ..
+                    } = ev
+                    {
+                        let status = format!(
+                            "Merender {}% {}{}",
+                            percent.unwrap_or(0.0).round() as i32,
+                            speed.unwrap_or_default(),
+                            eta.map(|e| format!(" · ETA {e}")).unwrap_or_default()
+                        );
+                        let _ = tx_ev.send(BgMsg::EditorExportProgress { percent, status });
+                        ctx_ev.request_repaint();
+                    }
+                }
+            });
+
+            let res = render_edited_clip(
+                &ff,
+                &clip,
+                &out_dir,
+                &desired_stem,
+                custom_export.as_deref(),
+                encoder,
+                &ev_tx,
+                &mut cancel_rx,
+            )
+            .await;
+
+            drop(ev_tx);
+            let _ = fwd.await;
+
+            let mapped = match res {
+                Ok(paths) => Ok(paths),
+                Err(FfmpegRunError::Cancelled) => Err("Ekspor dibatalkan oleh pengguna.".to_string()),
+                Err(FfmpegRunError::Failed(e)) => Err(e),
+            };
+            let _ = tx.send(BgMsg::EditorExportFinished(mapped));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_scan_storage(&mut self, ctx: &egui::Context) {
+        if self.scanning_storage {
+            return;
+        }
+        self.scanning_storage = true;
+        let dir = self.config.download_dir.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        self.rt.spawn(async move {
+            let breakdown = tokio::task::spawn_blocking(move || scan_storage_usage(&dir))
+                .await
+                .unwrap_or_default();
+            let _ = tx.send(BgMsg::StorageScanned(breakdown));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_check_for_update(&mut self, ctx: &egui::Context) {
+        if self.checking_update || self.downloading_update {
+            return;
+        }
+        self.checking_update = true;
+        self.update_error = None;
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = check_for_app_update().await;
+            let _ = tx.send(BgMsg::UpdateChecked(res));
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn start_download_update(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.available_update.clone() else {
+            return;
+        };
+        if self.downloading_update {
+            return;
+        }
+        self.downloading_update = true;
+        self.update_error = None;
+        self.update_progress_pct = Some(0.0);
+        self.update_status_text = format!("Menyiapkan unduhan v{}...", info.version);
+
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        self.rt.spawn(async move {
+            let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<(Option<f32>, String)>();
+            let tx_p = tx.clone();
+            let ctx_p = ctx_c.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some((percent, status)) = prog_rx.recv().await {
+                    let _ = tx_p.send(BgMsg::UpdateDownloadProgress { percent, status });
+                    ctx_p.request_repaint();
+                }
+            });
+
+            let res = download_update_binary(&info, prog_tx).await;
+            let _ = fwd.await;
+            let _ = tx.send(BgMsg::UpdateDownloadReady(res));
+            ctx_c.request_repaint();
+        });
     }
 
     fn refresh_results_cache(&mut self) {
@@ -1478,10 +2677,18 @@ impl ClipperApp {
             webcam_corner: job.webcam_corner,
             subtitle_mode: job.subtitle_mode,
             subtitle_lang: job.subtitle_lang,
+            subtitle_style: self.config.subtitle_style.clone(),
             browser_cookies: self.config.browser_cookies,
             subfolder_per_video: self.config.subfolder_per_video,
             encoder: self.active_encoder(),
             output_dir: self.config.download_dir.clone(),
+            max_parallel_renders: self.config.max_parallel_renders,
+            custom_export_dir: if self.config.copy_to_export_dir {
+                self.config.custom_export_dir.clone()
+            } else {
+                None
+            },
+            project_id: None,
             tools: self.tools.clone(),
             enable_ejs_remote: self.config.enable_ejs_remote,
             subtitle_tracks: job.subtitle_tracks.clone(),
@@ -2060,6 +3267,7 @@ impl ClipperApp {
             return;
         }
         self.stop_preview_playback();
+        let draft_project_id = self.upsert_current_draft_project(false);
         let Some(video) = &self.video else {
             return;
         };
@@ -2108,10 +3316,18 @@ impl ClipperApp {
             webcam_corner: self.config.webcam_corner,
             subtitle_mode: self.config.subtitle_mode,
             subtitle_lang: self.config.subtitle_lang,
+            subtitle_style: self.config.subtitle_style.clone(),
             browser_cookies: self.config.browser_cookies,
             subfolder_per_video: self.config.subfolder_per_video,
             encoder,
             output_dir: self.config.download_dir.clone(),
+            max_parallel_renders: self.config.max_parallel_renders,
+            custom_export_dir: if self.config.copy_to_export_dir {
+                self.config.custom_export_dir.clone()
+            } else {
+                None
+            },
+            project_id: draft_project_id,
             tools: self.tools.clone(),
             enable_ejs_remote: self.config.enable_ejs_remote,
             subtitle_tracks: video.subtitle_tracks.clone(),
@@ -2249,6 +3465,40 @@ impl ClipperApp {
                             self.stop_preview_playback();
                             self.refresh_results_cache();
                             self.active_tab = ActiveTab::Results;
+                        }
+
+                        ui.add_space(4.0);
+                        if nav_rail_item(
+                            ui,
+                            &self.assets.ic_folder,
+                            "Proyek",
+                            self.active_tab == ActiveTab::Projects,
+                            !self.projects.is_empty(),
+                            pal,
+                        )
+                        .on_hover_text("Daftar semua sesi Draft & Selesai Dirender")
+                        .clicked()
+                        {
+                            self.stop_preview_playback();
+                            self.reload_projects();
+                            self.active_tab = ActiveTab::Projects;
+                        }
+
+                        ui.add_space(4.0);
+                        if nav_rail_item(
+                            ui,
+                            &self.assets.ic_scissors,
+                            "Editor",
+                            self.active_tab == ActiveTab::Editor,
+                            self.editor.project.is_some(),
+                            pal,
+                        )
+                        .on_hover_text("Editor Klip Post-Render: Edit Caption, Gaya & Ekspor Ulang")
+                        .clicked()
+                        {
+                            self.stop_preview_playback();
+                            self.active_tab = ActiveTab::Editor;
+                            self.trigger_editor_media_load(ctx);
                         }
 
                         ui.add_space(4.0);
@@ -2437,6 +3687,26 @@ impl ClipperApp {
                         });
                         if open_tools_settings {
                             self.open_settings_at(SettingsTab::Tools);
+                        }
+                        if let Some(ref upd) = self.available_update.clone() {
+                            let lbl = format!("Update v{}", upd.version);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(lbl)
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pal.accent_text),
+                                    )
+                                    .fill(STATUS_CYAN)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .on_hover_text("Versi baru Clipper tersedia! Klik untuk pasang dari Pengaturan.")
+                                .clicked()
+                            {
+                                self.open_settings_at(SettingsTab::General);
+                            }
                         }
                     });
                 });
@@ -3472,79 +4742,101 @@ impl ClipperApp {
                             });
 
                             ui.add_space(3.0);
-                            // Row 2: transport buttons
+                            // Row 2: symbol-only transport buttons
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
-                                let play_lbl = match snap.state {
-                                    PlaybackState::Playing => "⏸ Jeda",
-                                    PlaybackState::Paused => "▶ Lanjut",
-                                    PlaybackState::Buffering => "⏳ Muat",
-                                    _ => "▶ Play Clip",
-                                };
-                                let play_btn = egui::Button::new(
-                                    RichText::new(play_lbl)
-                                        .size(11.0)
-                                        .strong()
-                                        .color(pal.accent_text),
-                                )
-                                .fill(pal.accent)
-                                .corner_radius(CornerRadius::same(6));
-                                if ui
-                                    .add_enabled(can_play, play_btn)
-                                    .on_hover_text("Putar / jeda clip terpilih (Spasi)")
-                                    .clicked()
-                                {
-                                    self.toggle_preview_playback(ctx);
-                                }
-
-                                if ui
-                                    .add_enabled(player_active, egui::Button::new("■").small())
-                                    .on_hover_text("Hentikan preview")
-                                    .clicked()
-                                {
-                                    self.stop_preview_playback();
-                                }
-
-                                let mute_lbl = if self.preview_muted { "🔇" } else { "🔊" };
-                                if ui
-                                    .small_button(mute_lbl)
-                                    .on_hover_text(if self.preview_muted {
-                                        "Nyalakan audio preview"
+                                let is_playing = matches!(snap.state, PlaybackState::Playing);
+                                let is_buf = matches!(snap.state, PlaybackState::Buffering);
+                                ui.add_enabled_ui(can_play, |ui| {
+                                    if is_buf {
+                                        ui.spinner();
+                                    } else if vector_icon_button(
+                                        ui,
+                                        if is_playing {
+                                            MediaIcon::Pause
+                                        } else {
+                                            MediaIcon::Play
+                                        },
+                                        Vec2::new(30.0, 24.0),
+                                        false,
+                                        true,
+                                        pal,
+                                    )
+                                    .on_hover_text(if is_playing {
+                                        "Jeda preview (Spasi)"
                                     } else {
-                                        "Bisukan audio preview"
+                                        "Putar / lanjut clip terpilih (Spasi)"
                                     })
                                     .clicked()
+                                    {
+                                        self.toggle_preview_playback(ctx);
+                                    }
+                                });
+
+                                ui.add_enabled_ui(player_active, |ui| {
+                                    if vector_icon_button(
+                                        ui,
+                                        MediaIcon::Stop,
+                                        Vec2::new(26.0, 24.0),
+                                        false,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_hover_text("Hentikan preview")
+                                    .clicked()
+                                    {
+                                        self.stop_preview_playback();
+                                    }
+                                });
+
+                                if vector_icon_button(
+                                    ui,
+                                    if self.preview_muted {
+                                        MediaIcon::VolumeOff
+                                    } else {
+                                        MediaIcon::VolumeOn
+                                    },
+                                    Vec2::new(26.0, 24.0),
+                                    false,
+                                    false,
+                                    pal,
+                                )
+                                .on_hover_text(if self.preview_muted {
+                                    "Nyalakan audio preview"
+                                } else {
+                                    "Bisukan audio preview"
+                                })
+                                .clicked()
                                 {
                                     self.preview_muted = !self.preview_muted;
                                     self.preview_player.set_muted(self.preview_muted);
                                 }
 
-                                let loop_btn = egui::Button::new(
-                                    RichText::new("🔁").size(11.0).color(if self.preview_loop {
-                                        pal.accent_text
-                                    } else {
-                                        pal.muted
-                                    }),
+                                if vector_icon_button(
+                                    ui,
+                                    MediaIcon::Loop,
+                                    Vec2::new(26.0, 24.0),
+                                    self.preview_loop,
+                                    false,
+                                    pal,
                                 )
-                                .fill(if self.preview_loop {
-                                    pal.accent
-                                } else {
-                                    pal.control
-                                })
-                                .corner_radius(CornerRadius::same(5));
-                                if ui
-                                    .add(loop_btn)
-                                    .on_hover_text("Ulang otomatis (Loop) saat selesai")
-                                    .clicked()
+                                .on_hover_text("Ulang otomatis (Loop) saat selesai")
+                                .clicked()
                                 {
                                     self.preview_loop = !self.preview_loop;
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .small_button("⛶")
-                                        .on_hover_text("Perbesar layar preview player")
-                                        .clicked()
+                                    if vector_icon_button(
+                                        ui,
+                                        MediaIcon::Expand,
+                                        Vec2::new(26.0, 24.0),
+                                        false,
+                                        false,
+                                        pal,
+                                    )
+                                    .on_hover_text("Perbesar layar preview player")
+                                    .clicked()
                                     {
                                         self.show_expanded_preview_modal = true;
                                     }
@@ -3664,39 +4956,16 @@ impl ClipperApp {
         card_frame(pal).show(ui, |ui| {
             let downloading = self.is_downloading();
 
-            // Board header row (title left, action buttons right)
+            // Board header row (title left with reserved width, primary action right)
+            let video_meta = self
+                .video
+                .as_ref()
+                .map(|v| (v.duration, v.chapters.len(), !v.heatmap.is_empty()));
+
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    let micro_text = if downloading {
-                        "DAFTAR POTONGAN  ·  SEDANG MENGUNDUH".to_string()
-                    } else if self.video.is_some() {
-                        match self.ui_mode {
-                            UiMode::Clips => {
-                                format!("DAFTAR POTONGAN  ·  {} PART SIAP", self.clips.len())
-                            }
-                            UiMode::FullVideo => "MODE PENUH  ·  SIAP DIUNDUH".to_string(),
-                        }
-                    } else {
-                        "DAFTAR POTONGAN  ·  MENUNGGU".to_string()
-                    };
-                    ui.label(RichText::new(micro_text).size(10.5).color(pal.micro));
-                    ui.label(
-                        RichText::new("Daftar Potongan")
-                            .size(18.0)
-                            .strong()
-                            .color(pal.text),
-                    );
-                });
-
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let video_meta = self
-                        .video
-                        .as_ref()
-                        .map(|v| (v.duration, v.chapters.len(), !v.heatmap.is_empty()));
-                    if let Some((raw_dur, chapter_count, has_heatmap)) = video_meta {
-                        let total_dur = if raw_dur > 1.0 { raw_dur } else { 60.0 };
-
+                    if let Some((raw_dur, _, _)) = video_meta {
+                        let _ = raw_dur;
                         if downloading {
                             if ui
                                 .add(
@@ -3755,183 +5024,6 @@ impl ClipperApp {
                             {
                                 self.start_download(ctx);
                             }
-
-                            if ui
-                                .add_enabled(
-                                    self.time_input_error.is_none(),
-                                    secondary_button("+ Antrean", pal).min_size(Vec2::new(88.0, 34.0)),
-                                )
-                                .on_hover_text("Tambahkan video & part ini ke daftar Antrean")
-                                .clicked()
-                            {
-                                self.enqueue_current_video();
-                                self.active_tab = ActiveTab::Queue;
-                            }
-
-                            if ui
-                                .add(
-                                    secondary_icon_button(
-                                        &self.assets.ic_folder,
-                                        "Folder",
-                                        pal,
-                                    )
-                                    .min_size(Vec2::new(84.0, 34.0)),
-                                )
-                                .on_hover_text("Buka folder hasil")
-                                .clicked()
-                            {
-                                open_folder_in_explorer(&self.config.download_dir);
-                            }
-
-                            if self.ui_mode == UiMode::Clips {
-                                if ui
-                                    .add(
-                                        secondary_button("+ Part", pal)
-                                            .min_size(Vec2::new(72.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.add_new_clip(total_dur, None, None);
-                                }
-
-                                if has_heatmap {
-                                    let mut viral_choice: Option<(usize, f64)> = None;
-                                    egui::Frame::new()
-                                        .fill(pal.control)
-                                        .stroke(Stroke::new(
-                                            1.0_f32,
-                                            Color32::from_rgba_unmultiplied(
-                                                pal.accent.r(),
-                                                pal.accent.g(),
-                                                pal.accent.b(),
-                                                120,
-                                            ),
-                                        ))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.set_height(28.0);
-                                            ui.menu_button(
-                                                RichText::new("Momen Viral")
-                                                    .color(pal.accent)
-                                                    .strong(),
-                                                |ui| {
-                                                    ui.set_min_width(210.0);
-                                                    for (n, secs, lbl) in [
-                                                        (
-                                                            3_usize,
-                                                            30.0_f64,
-                                                            "Top 3 Momen Viral (30 dtk)",
-                                                        ),
-                                                        (
-                                                            5,
-                                                            30.0,
-                                                            "Top 5 Momen Viral (30 dtk)",
-                                                        ),
-                                                        (
-                                                            3,
-                                                            60.0,
-                                                            "Top 3 Momen Viral (60 dtk)",
-                                                        ),
-                                                        (
-                                                            5,
-                                                            60.0,
-                                                            "Top 5 Momen Viral (60 dtk)",
-                                                        ),
-                                                    ] {
-                                                        if ui.button(lbl).clicked() {
-                                                            viral_choice = Some((n, secs));
-                                                            ui.close_menu();
-                                                        }
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    if let Some((n, secs)) = viral_choice {
-                                        if let Some(v) = &self.video {
-                                            let viral = extract_viral_moments(
-                                                &v.heatmap, total_dur, n, secs,
-                                            );
-                                            if !viral.is_empty() {
-                                                self.stop_preview_playback();
-                                                self.clips = viral;
-                                                self.selected_clip_idx = 0;
-                                                self.sync_inputs_from_selected_clip();
-                                            }
-                                        }
-                                    }
-                                }
-
-                                let has_chapters = chapter_count > 0;
-                                let mut picked_split: Option<f64> = None;
-                                let mut convert_chapters = false;
-
-                                egui::Frame::new()
-                                    .fill(pal.control)
-                                    .stroke(Stroke::new(1.0_f32, pal.control_border))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(Margin::symmetric(8, 2))
-                                    .show(ui, |ui| {
-                                        ui.set_height(28.0);
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        ui.menu_button(
-                                            RichText::new("Bagi Otomatis").color(pal.text),
-                                            |ui| {
-                                                ui.set_min_width(195.0);
-                                                for (secs, label) in [
-                                                    (30.0_f64, "Tiap 30 detik"),
-                                                    (60.0_f64, "Tiap 1 menit"),
-                                                    (120.0_f64, "Tiap 2 menit"),
-                                                    (180.0_f64, "Tiap 3 menit"),
-                                                    (300.0_f64, "Tiap 5 menit"),
-                                                    (600.0_f64, "Tiap 10 menit"),
-                                                ] {
-                                                    let est = ((total_dur / secs).ceil()
-                                                        as usize)
-                                                        .clamp(1, 60);
-                                                    if ui
-                                                        .button(format!("{label} ({est} part)"))
-                                                        .clicked()
-                                                    {
-                                                        picked_split = Some(secs);
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                                if has_chapters {
-                                                    ui.separator();
-                                                    if ui
-                                                        .button(format!(
-                                                            "Jadikan Semua Chapter ({chapter_count} part)"
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        convert_chapters = true;
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            },
-                                        );
-                                        ui.add(icon_image(
-                                            &self.assets.ic_split,
-                                            14.0,
-                                            Some(pal.text),
-                                        ));
-                                    });
-
-                                if let Some(secs) = picked_split {
-                                    let generated = generate_auto_split_parts(total_dur, secs);
-                                    if !generated.is_empty() {
-                                        self.stop_preview_playback();
-                                        self.clips = generated;
-                                        self.selected_clip_idx = 0;
-                                        self.sync_inputs_from_selected_clip();
-                                    }
-                                }
-                                if convert_chapters {
-                                    self.stop_preview_playback();
-                                    self.apply_all_chapters_as_parts();
-                                }
-                            }
                         }
                     } else if ui
                         .add_enabled(
@@ -3942,8 +5034,218 @@ impl ClipperApp {
                     {
                         self.reset_session();
                     }
+
+                    let rem_w = ui.available_width().max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rem_w, 38.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            let micro_text = if downloading {
+                                "DAFTAR POTONGAN  ·  SEDANG MENGUNDUH".to_string()
+                            } else if self.video.is_some() {
+                                match self.ui_mode {
+                                    UiMode::Clips => {
+                                        format!("DAFTAR POTONGAN  ·  {} PART SIAP", self.clips.len())
+                                    }
+                                    UiMode::FullVideo => "MODE PENUH  ·  SIAP DIUNDUH".to_string(),
+                                }
+                            } else {
+                                "DAFTAR POTONGAN  ·  MENUNGGU".to_string()
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(micro_text).size(10.5).color(pal.micro))
+                                    .truncate(),
+                            );
+                            ui.label(
+                                RichText::new("Daftar Potongan")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                        },
+                    );
                 });
             });
+
+            // Secondary board action toolbar (wrapped cleanly, never overlaps header title)
+            if let Some((raw_dur, chapter_count, has_heatmap)) = video_meta {
+                if !downloading {
+                    let total_dur = if raw_dur > 1.0 { raw_dur } else { 60.0 };
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        if self.ui_mode == UiMode::Clips {
+                            if ui
+                                .add(secondary_button("+ Part", pal).min_size(Vec2::new(72.0, 30.0)))
+                                .clicked()
+                            {
+                                self.add_new_clip(total_dur, None, None);
+                            }
+
+                            if has_heatmap {
+                                let mut viral_choice: Option<(usize, f64)> = None;
+                                egui::Frame::new()
+                                    .fill(pal.control)
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(
+                                            pal.accent.r(),
+                                            pal.accent.g(),
+                                            pal.accent.b(),
+                                            120,
+                                        ),
+                                    ))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(8, 2))
+                                    .show(ui, |ui| {
+                                        ui.set_height(26.0);
+                                        ui.menu_button(
+                                            RichText::new("Momen Viral")
+                                                .color(pal.accent)
+                                                .strong(),
+                                            |ui| {
+                                                ui.set_min_width(210.0);
+                                                for (n, secs, lbl) in [
+                                                    (3_usize, 30.0_f64, "Top 3 Momen Viral (30 dtk)"),
+                                                    (5, 30.0, "Top 5 Momen Viral (30 dtk)"),
+                                                    (3, 60.0, "Top 3 Momen Viral (60 dtk)"),
+                                                    (5, 60.0, "Top 5 Momen Viral (60 dtk)"),
+                                                ] {
+                                                    if ui.button(lbl).clicked() {
+                                                        viral_choice = Some((n, secs));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                if let Some((n, secs)) = viral_choice {
+                                    if let Some(v) = &self.video {
+                                        let viral = extract_viral_moments(
+                                            &v.heatmap, total_dur, n, secs,
+                                        );
+                                        if !viral.is_empty() {
+                                            self.stop_preview_playback();
+                                            self.clips = viral;
+                                            self.selected_clip_idx = 0;
+                                            self.sync_inputs_from_selected_clip();
+                                        }
+                                    }
+                                }
+                            }
+
+                            let has_chapters = chapter_count > 0;
+                            let mut picked_split: Option<f64> = None;
+                            let mut convert_chapters = false;
+
+                            egui::Frame::new()
+                                .fill(pal.control)
+                                .stroke(Stroke::new(1.0_f32, pal.control_border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.set_height(26.0);
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ui.add(icon_image(
+                                        &self.assets.ic_split,
+                                        14.0,
+                                        Some(pal.text),
+                                    ));
+                                    ui.menu_button(
+                                        RichText::new("Bagi Otomatis").color(pal.text),
+                                        |ui| {
+                                            ui.set_min_width(195.0);
+                                            for (secs, label) in [
+                                                (30.0_f64, "Tiap 30 detik"),
+                                                (60.0_f64, "Tiap 1 menit"),
+                                                (120.0_f64, "Tiap 2 menit"),
+                                                (180.0_f64, "Tiap 3 menit"),
+                                                (300.0_f64, "Tiap 5 menit"),
+                                                (600.0_f64, "Tiap 10 menit"),
+                                            ] {
+                                                let est = ((total_dur / secs).ceil() as usize)
+                                                    .clamp(1, 60);
+                                                if ui
+                                                    .button(format!("{label} ({est} part)"))
+                                                    .clicked()
+                                                {
+                                                    picked_split = Some(secs);
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                            if has_chapters {
+                                                ui.separator();
+                                                if ui
+                                                    .button(format!(
+                                                        "Jadikan Semua Chapter ({chapter_count} part)"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    convert_chapters = true;
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+
+                            if let Some(secs) = picked_split {
+                                let generated = generate_auto_split_parts(total_dur, secs);
+                                if !generated.is_empty() {
+                                    self.stop_preview_playback();
+                                    self.clips = generated;
+                                    self.selected_clip_idx = 0;
+                                    self.sync_inputs_from_selected_clip();
+                                }
+                            }
+                            if convert_chapters {
+                                self.stop_preview_playback();
+                                self.apply_all_chapters_as_parts();
+                            }
+                        }
+
+                        if ui
+                            .add_enabled(
+                                !self.clips.is_empty(),
+                                secondary_button("Simpan Draft", pal).min_size(Vec2::new(96.0, 30.0)),
+                            )
+                            .on_hover_text("Simpan sesi pemotongan ini ke tab Proyek agar bisa dilanjutkan kapan saja")
+                            .clicked()
+                        {
+                            if self.upsert_current_draft_project(true).is_some() {
+                                self.project_feedback = Some((
+                                    true,
+                                    "Sesi disimpan sebagai Draft di tab Proyek.".to_string(),
+                                ));
+                            }
+                        }
+
+                        if ui
+                            .add_enabled(
+                                self.time_input_error.is_none(),
+                                secondary_button("+ Antrean", pal).min_size(Vec2::new(86.0, 30.0)),
+                            )
+                            .on_hover_text("Tambahkan video & part ini ke daftar Antrean")
+                            .clicked()
+                        {
+                            self.enqueue_current_video();
+                            self.active_tab = ActiveTab::Queue;
+                        }
+
+                        if ui
+                            .add(
+                                secondary_icon_button(&self.assets.ic_folder, "Folder", pal)
+                                    .min_size(Vec2::new(82.0, 30.0)),
+                            )
+                            .on_hover_text("Buka folder hasil")
+                            .clicked()
+                        {
+                            open_folder_in_explorer(&self.config.download_dir);
+                        }
+                    });
+                }
+            }
 
             // Clean full-width render estimate strip directly underneath the header (never collides with buttons)
             if let Some(video) = &self.video {
@@ -4843,6 +6145,7 @@ impl ClipperApp {
 
     fn render_download_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
         let cfg_vertical = self.config.aspect_ratio.is_vertical();
+        let mut pending_open_editor_prj: Option<ClipProject> = None;
         match &self.download_status {
             DownloadStatus::Idle => return,
             DownloadStatus::Downloading {
@@ -5042,6 +6345,12 @@ impl ClipperApp {
                 output_dir,
             } => {
                 let dir_clone = output_dir.clone();
+                let open_prj = self.active_project_id.as_ref().and_then(|pid| {
+                    self.projects
+                        .iter()
+                        .find(|p| &p.id == pid && !p.clips.is_empty())
+                        .cloned()
+                });
                 let bg = Color32::from_rgba_unmultiplied(
                     STATUS_GREEN.r(),
                     STATUS_GREEN.g(),
@@ -5054,7 +6363,7 @@ impl ClipperApp {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(12.0)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
                                     "✓ Selesai! {saved_count} file berhasil disimpan ke {}",
@@ -5066,6 +6375,11 @@ impl ClipperApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.add(lime_button("Buka Folder Hasil")).clicked() {
                                     open_folder_in_explorer(&dir_clone);
+                                }
+                                if let Some(prj) = open_prj {
+                                    if ui.add(secondary_button("Buka di Editor", pal)).clicked() {
+                                        pending_open_editor_prj = Some(prj);
+                                    }
                                 }
                             });
                         });
@@ -5124,6 +6438,9 @@ impl ClipperApp {
                         }
                     });
             }
+        }
+        if let Some(prj) = pending_open_editor_prj {
+            self.open_project_in_editor(ctx, prj, 0);
         }
         ui.add_space(10.0);
     }
@@ -5324,36 +6641,6 @@ impl ClipperApp {
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("#{}", i + 1))
-                                        .strong()
-                                        .color(pal.accent),
-                                );
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&job.title)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(pal.text),
-                                    );
-                                    let ratio_summary = job
-                                        .aspect_ratios
-                                        .iter()
-                                        .map(|r| r.file_tag())
-                                        .collect::<Vec<_>>()
-                                        .join(" + ");
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{}  ·  {}  ·  {}  ·  {}",
-                                            mode_txt,
-                                            job.quality.label(),
-                                            ratio_summary,
-                                            job.subtitle_mode.label()
-                                        ))
-                                        .size(11.0)
-                                        .color(pal.micro),
-                                    );
-                                });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let can_del = !matches!(
                                         job.status,
@@ -5372,6 +6659,51 @@ impl ClipperApp {
                                         remove_idx = Some(i);
                                     }
                                     ui.label(RichText::new(st_text).size(11.5).color(st_color));
+
+                                    let rem_w = ui.available_width().max(80.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(rem_w, 38.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("#{}", i + 1))
+                                                    .strong()
+                                                    .color(pal.accent),
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&job.title)
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(pal.text),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&job.title);
+                                                let ratio_summary = job
+                                                    .aspect_ratios
+                                                    .iter()
+                                                    .map(|r| r.file_tag())
+                                                    .collect::<Vec<_>>()
+                                                    .join(" + ");
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}  ·  {}  ·  {}  ·  {}",
+                                                            mode_txt,
+                                                            job.quality.label(),
+                                                            ratio_summary,
+                                                            job.subtitle_mode.label()
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(pal.micro),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
+                                        },
+                                    );
                                 });
                             });
                         });
@@ -5387,22 +6719,6 @@ impl ClipperApp {
     fn render_results_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         card_frame(pal).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("HASIL UNDUHAN").size(10.5).color(pal.micro));
-                    ui.label(
-                        RichText::new("File Tersimpan")
-                            .size(18.0)
-                            .strong()
-                            .color(pal.text),
-                    );
-                    ui.label(
-                        RichText::new(self.config.download_dir.display().to_string())
-                            .monospace()
-                            .size(11.5)
-                            .color(pal.muted),
-                    );
-                });
-
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(lime_icon_button(&self.assets.ic_folder, "Buka Folder"))
@@ -5425,6 +6741,32 @@ impl ClipperApp {
                         self.results_feedback = None;
                         self.refresh_results_cache();
                     }
+
+                    let rem_w = ui.available_width().max(120.0);
+                    let dir_str = self.config.download_dir.display().to_string();
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rem_w, 56.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.label(RichText::new("HASIL UNDUHAN").size(10.5).color(pal.micro));
+                            ui.label(
+                                RichText::new("File Tersimpan")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&dir_str)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(pal.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&dir_str);
+                        },
+                    );
                 });
             });
 
@@ -5460,6 +6802,7 @@ impl ClipperApp {
                 ui.add_space(28.0);
             } else {
                 let mut play_target: Option<PathBuf> = None;
+                let mut edit_target: Option<PathBuf> = None;
                 let mut reveal_target: Option<PathBuf> = None;
                 let mut confirm_delete_target: Option<PathBuf> = None;
                 let mut cancel_delete = false;
@@ -5485,41 +6828,8 @@ impl ClipperApp {
                         .inner_margin(Margin::symmetric(12, 9))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let ext_bg = Color32::from_rgba_unmultiplied(
-                                    pal.accent.r(),
-                                    pal.accent.g(),
-                                    pal.accent.b(),
-                                    28,
-                                );
-                                egui::Frame::new()
-                                    .fill(ext_bg)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(&entry.ext)
-                                                .size(10.5)
-                                                .strong()
-                                                .color(pal.accent),
-                                        );
-                                    });
-
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(&entry.name)
-                                                .size(13.0)
-                                                .color(pal.text),
-                                        )
-                                        .frame(false),
-                                    )
-                                    .on_hover_text("Klik untuk memutar file")
-                                    .clicked()
-                                {
-                                    play_target = Some(entry.path.clone());
-                                }
-
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     if is_pending_delete {
                                         if ui
                                             .add(secondary_button("Batal", pal))
@@ -5576,6 +6886,22 @@ impl ClipperApp {
                                         {
                                             play_target = Some(entry.path.clone());
                                         }
+                                        let is_video_file = matches!(
+                                            entry.ext.as_str(),
+                                            "MP4" | "MKV" | "MOV" | "WEBM" | "M4V" | "AVI"
+                                        );
+                                        if is_video_file
+                                            && ui
+                                                .add(secondary_icon_button(
+                                                    &self.assets.ic_scissors,
+                                                    "Edit",
+                                                    pal,
+                                                ))
+                                                .on_hover_text("Buka video di Studio Editor (potong klip, caption, foto overlay & ekspor ulang)")
+                                                .clicked()
+                                        {
+                                            edit_target = Some(entry.path.clone());
+                                        }
                                     }
 
                                     let mb = (entry.size_bytes as f64) / (1024.0 * 1024.0);
@@ -5584,6 +6910,51 @@ impl ClipperApp {
                                             .monospace()
                                             .size(11.5)
                                             .color(pal.muted),
+                                    );
+
+                                    // Reserve left area strictly from remaining width so long filenames truncate cleanly
+                                    let rem_w = ui.available_width().max(64.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(rem_w, 26.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            let ext_bg = Color32::from_rgba_unmultiplied(
+                                                pal.accent.r(),
+                                                pal.accent.g(),
+                                                pal.accent.b(),
+                                                28,
+                                            );
+                                            egui::Frame::new()
+                                                .fill(ext_bg)
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(Margin::symmetric(6, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(&entry.ext)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(pal.accent),
+                                                    );
+                                                });
+
+                                            let name_resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(&entry.name)
+                                                            .size(13.0)
+                                                            .color(pal.text),
+                                                    )
+                                                    .truncate()
+                                                    .sense(Sense::click()),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{}\n(Klik untuk memutar file)",
+                                                    entry.name
+                                                ));
+                                            if name_resp.clicked() {
+                                                play_target = Some(entry.path.clone());
+                                            }
+                                        },
                                     );
                                 });
                             });
@@ -5596,6 +6967,10 @@ impl ClipperApp {
                 }
                 if let Some(p) = request_delete {
                     self.pending_delete_file = Some(p);
+                }
+                if let Some(p) = edit_target {
+                    let ctx_clone = ui.ctx().clone();
+                    self.open_video_file_in_editor(&ctx_clone, p);
                 }
                 if let Some(p) = play_target {
                     match open_file_default(&p) {
@@ -5626,6 +7001,386 @@ impl ClipperApp {
                 }
             }
         });
+    }
+
+    fn render_projects_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        card_frame(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(secondary_button("Segarkan", pal)).clicked() {
+                        self.pending_delete_project = None;
+                        self.project_feedback = None;
+                        self.reload_projects();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.project_search)
+                            .desired_width(180.0)
+                            .hint_text("Cari judul proyek..."),
+                    );
+
+                    let rem_w = ui.available_width().max(120.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(rem_w, 40.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.label(RichText::new("SESI & PROYEK").size(10.5).color(pal.micro));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Proyek Tersimpan (Draft & Selesai Dirender)")
+                                        .size(18.0)
+                                        .strong()
+                                        .color(pal.text),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                for filter in ProjectFilter::ALL {
+                    let count = match filter {
+                        ProjectFilter::All => self.projects.len(),
+                        ProjectFilter::Draft => self
+                            .projects
+                            .iter()
+                            .filter(|p| p.status == ProjectStatus::Draft)
+                            .count(),
+                        ProjectFilter::Rendered => self
+                            .projects
+                            .iter()
+                            .filter(|p| p.status == ProjectStatus::Rendered)
+                            .count(),
+                    };
+                    let active = self.project_filter == filter;
+                    let fill = if active { pal.accent } else { pal.control };
+                    let fg = if active { pal.accent_text } else { pal.text };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("{} ({count})", filter.label()))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(fg),
+                            )
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.project_filter = filter;
+                    }
+                }
+            });
+
+            if let Some((ok, msg)) = &self.project_feedback {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(msg)
+                        .size(12.0)
+                        .color(if *ok { STATUS_GREEN } else { STATUS_RED }),
+                );
+            }
+
+            ui.add_space(12.0);
+            let search_low = self.project_search.trim().to_lowercase();
+            let filtered: Vec<ClipProject> = self
+                .projects
+                .iter()
+                .filter(|p| {
+                    let status_ok = match self.project_filter {
+                        ProjectFilter::All => true,
+                        ProjectFilter::Draft => p.status == ProjectStatus::Draft,
+                        ProjectFilter::Rendered => p.status == ProjectStatus::Rendered,
+                    };
+                    let search_ok =
+                        search_low.is_empty() || p.title.to_lowercase().contains(&search_low);
+                    status_ok && search_ok
+                })
+                .cloned()
+                .collect();
+
+            if filtered.is_empty() {
+                ui.add_space(28.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("Belum ada proyek di kategori ini")
+                            .size(15.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Klik \"Simpan Draft\" di tab Home atau render klip untuk otomatis menyimpannya sebagai proyek yang dapat dibuka lagi kapan saja.")
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
+                });
+                ui.add_space(28.0);
+                return;
+            }
+
+            let mut open_editor_prj: Option<ClipProject> = None;
+            let mut open_home_prj: Option<ClipProject> = None;
+            let mut req_delete_id: Option<String> = None;
+            let mut confirm_delete_id: Option<String> = None;
+            let mut cancel_delete = false;
+
+            for prj in &filtered {
+                let is_del = self
+                    .pending_delete_project
+                    .as_ref()
+                    .is_some_and(|id| id == &prj.id);
+                let (badge_col, badge_bg) = match prj.status {
+                    ProjectStatus::Draft => (
+                        STATUS_CYAN,
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 24),
+                    ),
+                    ProjectStatus::Rendered => (
+                        STATUS_GREEN,
+                        Color32::from_rgba_unmultiplied(34, 197, 94, 24),
+                    ),
+                };
+
+                egui::Frame::new()
+                    .fill(pal.control)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if is_del { STATUS_RED } else { pal.control_border },
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if is_del {
+                                    if ui.add(secondary_button("Batal", pal)).clicked() {
+                                        cancel_delete = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Ya, Hapus")
+                                                    .color(Color32::WHITE)
+                                                    .strong(),
+                                            )
+                                            .fill(STATUS_RED)
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        confirm_delete_id = Some(prj.id.clone());
+                                    }
+                                } else {
+                                    if ui.add(secondary_button("Hapus", pal)).clicked() {
+                                        req_delete_id = Some(prj.id.clone());
+                                    }
+                                    if !prj.source_url.trim().is_empty()
+                                        && ui.add(secondary_button("Muat di Home", pal)).clicked()
+                                    {
+                                        open_home_prj = Some(prj.clone());
+                                    }
+                                    if !prj.clips.is_empty()
+                                        && ui.add(lime_button("Buka di Editor")).clicked()
+                                    {
+                                        open_editor_prj = Some(prj.clone());
+                                    }
+                                }
+
+                                let rem_w = ui.available_width().max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(rem_w, 42.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.horizontal(|ui| {
+                                            egui::Frame::new()
+                                                .fill(badge_bg)
+                                                .stroke(Stroke::new(1.0_f32, badge_col))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(prj.status.label())
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(badge_col),
+                                                    );
+                                                });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&prj.title)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(pal.text),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&prj.title);
+                                        });
+                                        ui.add_space(2.0);
+                                        let src_kind = if prj.source_is_local {
+                                            "Video Lokal"
+                                        } else {
+                                            "YouTube"
+                                        };
+                                        let meta = format!(
+                                            "{src_kind} · {} part · {} klip siap edit · {}",
+                                            prj.clip_parts.len(),
+                                            prj.clips.len(),
+                                            prj.source_url
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&meta)
+                                                    .size(11.0)
+                                                    .color(pal.muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&prj.source_url);
+                                    },
+                                );
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            if cancel_delete {
+                self.pending_delete_project = None;
+            }
+            if let Some(id) = req_delete_id {
+                self.pending_delete_project = Some(id);
+            }
+            if let Some(id) = confirm_delete_id {
+                self.pending_delete_project = None;
+                match delete_project(&id, true) {
+                    Ok(()) => {
+                        if self.editor.project.as_ref().is_some_and(|p| p.id == id) {
+                            self.editor.stop_playback();
+                            self.editor.project = None;
+                        }
+                        self.reload_projects();
+                        self.project_feedback =
+                            Some((true, "Proyek berhasil dihapus.".to_string()));
+                    }
+                    Err(e) => {
+                        self.project_feedback = Some((false, e));
+                    }
+                }
+            }
+            if let Some(prj) = open_editor_prj {
+                self.open_project_in_editor(ctx, prj, 0);
+            }
+            if let Some(prj) = open_home_prj {
+                self.active_project_id = Some(prj.id.clone());
+                self.active_tab = ActiveTab::Home;
+                if !prj.clip_parts.is_empty() {
+                    self.clips = prj
+                        .clip_parts
+                        .iter()
+                        .map(|cp| ClipPart {
+                            label: cp.label.clone(),
+                            start_sec: cp.start_sec,
+                            end_sec: cp.end_sec,
+                        })
+                        .collect();
+                    self.selected_clip_idx = 0;
+                    self.sync_inputs_from_selected_clip();
+                }
+                if prj.source_is_local {
+                    let p = PathBuf::from(&prj.source_url);
+                    if p.is_file() {
+                        self.start_probe_local_video(ctx, p);
+                    }
+                } else {
+                    self.url_input = prj.source_url.clone();
+                    self.start_fetch_video(ctx);
+                }
+            }
+        });
+    }
+
+    fn render_editor_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pal: &Palette) {
+        self.trigger_editor_media_load(ctx);
+        let mut pending_still_seek: Option<(PathBuf, f64, bool, Option<String>, Option<PathBuf>)> =
+            None;
+        let ff_opt = self.tools.ffmpeg.path.clone();
+        let whisper_ready = self.tools.whisper_ready();
+        let encoder = self.active_encoder();
+
+        let action = self.editor.render(
+            ui,
+            ctx,
+            pal,
+            ff_opt.as_ref(),
+            whisper_ready,
+            encoder,
+            &mut pending_still_seek,
+        );
+
+        if let Some((path, sec, is_vert, vf, wd)) = pending_still_seek {
+            let (pw, ph) = if is_vert {
+                (PORTRAIT_PREVIEW_W, PORTRAIT_PREVIEW_H)
+            } else {
+                (PREVIEW_W, PREVIEW_H)
+            };
+            self.start_editor_still_frame(ctx, path, sec, pw, ph, vf, wd);
+        }
+
+        match action {
+            EditorAction::None => {}
+            EditorAction::ImportPhoto => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Foto / Gambar", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file()
+                {
+                    if let Err(err) = self.editor.add_photo_overlay(ctx, path) {
+                        self.editor.photo_import_notice = Some((false, err));
+                    }
+                }
+            }
+            EditorAction::ChangeAspectRatio {
+                clip_id,
+                ratio,
+                webcam_corner,
+            } => {
+                self.apply_editor_aspect_ratio(ctx, clip_id, ratio, webcam_corner);
+            }
+            EditorAction::TranscribeWithWhisper {
+                clip_id,
+                video_path,
+                lang,
+            } => {
+                self.start_editor_whisper(ctx, clip_id, video_path, lang);
+            }
+            EditorAction::RenderExport { clip, desired_stem } => {
+                self.start_editor_export(ctx, clip, desired_stem);
+            }
+            EditorAction::CancelExport => {
+                if let Some(tx) = self.editor.export_cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+            EditorAction::RequestOpenProjects => {
+                self.reload_projects();
+                self.active_tab = ActiveTab::Projects;
+            }
+            EditorAction::RequestOpenResults => {
+                self.refresh_results_cache();
+                self.active_tab = ActiveTab::Results;
+            }
+            EditorAction::OpenFile(p) => {
+                let _ = open_file_default(&p);
+            }
+            EditorAction::RevealFile(p) => {
+                reveal_file_in_explorer(&p);
+            }
+        }
     }
 
     fn render_logs_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) {
@@ -5800,7 +7555,7 @@ impl ClipperApp {
         let ai_ready = self.config.ai.is_active_ready();
         let render_ready = self.tools.whisper_ready() || !self.available_gpu_encoders.is_empty();
 
-        let tabs: [(SettingsTab, &str, Option<Color32>); 4] = [
+        let tabs: [(SettingsTab, &str, Option<Color32>); 5] = [
             (
                 SettingsTab::Tools,
                 "Alat & Engine",
@@ -5816,6 +7571,7 @@ impl ClipperApp {
                 "Render & Caption",
                 Some(if render_ready { STATUS_GREEN } else { pal.micro }),
             ),
+            (SettingsTab::Storage, "Penyimpanan", None),
             (SettingsTab::General, "Umum & Simpan", None),
         ];
 
@@ -5872,8 +7628,11 @@ impl ClipperApp {
                     tools_reprobe_needed,
                 );
             }
+            SettingsTab::Storage => {
+                self.render_settings_storage_tab(ui, ctx, pal);
+            }
             SettingsTab::General => {
-                self.render_settings_general_tab(ui, pal, config_changed);
+                self.render_settings_general_tab(ui, ctx, pal, config_changed);
             }
         }
     }
@@ -6838,6 +8597,9 @@ impl ClipperApp {
                                     VideoEncoderPreference::Qsv => {
                                         self.available_gpu_encoders.contains(&GpuEncoder::Qsv)
                                     }
+                                    VideoEncoderPreference::VideoToolbox => self
+                                        .available_gpu_encoders
+                                        .contains(&GpuEncoder::VideoToolbox),
                                 };
                                 let item_text = if available {
                                     pref.label().to_string()
@@ -6861,10 +8623,108 @@ impl ClipperApp {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Saat Potong Presisi atau Rasio 9:16 aktif, GPU mengambil alih encode video agar CPU lebih ringan. Jika GPU gagal, Clipper otomatis beralih ke CPU.",
+                    "Saat Potong Presisi atau Rasio 9:16 aktif, GPU (NVENC, AMF, QuickSync, VideoToolbox) mengambil alih encode video agar CPU lebih ringan. Jika GPU gagal, Clipper otomatis beralih ke CPU.",
                 )
                 .size(11.5)
                 .color(pal.micro),
+            );
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            let avail_mb = detect_available_ram_mb();
+            let eff_limit = compute_adaptive_parallel_render_limit(
+                self.config.max_parallel_renders,
+                avail_mb,
+                self.active_encoder(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Render Paralel (Hingga 4 Klip Bersamaan)")
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "Aktif saat ini: {eff_limit} proses paralel (RAM tersedia: {:.1} GB, encoder: {}).",
+                            avail_mb as f64 / 1024.0,
+                            self.active_encoder().short_label()
+                        ))
+                        .size(11.5)
+                        .color(STATUS_GREEN),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for (val, lbl) in [
+                        (4_u8, "4"),
+                        (3_u8, "3"),
+                        (2_u8, "2"),
+                        (1_u8, "1"),
+                        (0_u8, "Auto"),
+                    ] {
+                        let sel = self.config.max_parallel_renders == val;
+                        if ui
+                            .selectable_label(sel, RichText::new(lbl).strong())
+                            .clicked()
+                        {
+                            self.config.max_parallel_renders = val;
+                            *config_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("Mode Auto secara cerdas memilih 1–4 klip paralel menyesuaikan sisa memori RAM PC agar tetap kencang tanpa macet.")
+                    .size(11.0)
+                    .color(pal.micro),
+            );
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("Gaya Subtitle Bawaan (4 Preset × 4 Mode Kemunculan)")
+                    .size(13.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for preset in SubtitleStylePreset::ALL {
+                    let sel = self.config.subtitle_style.preset == preset;
+                    if ui
+                        .selectable_label(sel, RichText::new(preset.label()).strong())
+                        .on_hover_text(preset.short_desc())
+                        .clicked()
+                    {
+                        self.config.subtitle_style.apply_preset(preset);
+                        *config_changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Mode Kemunculan:").size(11.5).color(pal.muted));
+                for mode in SubtitleDisplayMode::ALL {
+                    let sel = self.config.subtitle_style.display_mode == mode;
+                    if ui
+                        .selectable_label(sel, mode.label())
+                        .on_hover_text(mode.short_desc())
+                        .clicked()
+                    {
+                        self.config.subtitle_style.display_mode = mode;
+                        *config_changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Kustomisasi penuh (font, warna, tebal outline, lebar kotak, posisi seret & geser timing) juga bisa langsung diubah per klip di tab Editor.")
+                    .size(11.0)
+                    .color(pal.micro),
             );
         });
 
@@ -7047,9 +8907,175 @@ impl ClipperApp {
         });
     }
 
+    fn render_settings_storage_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        pal: &Palette,
+    ) {
+        if self.storage_breakdown.is_none() && !self.scanning_storage {
+            self.start_scan_storage(ctx);
+        }
+
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Manajemen Penyimpanan & Cache")
+                            .size(13.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new("Pantau pemakaian ruang disk Clipper dan bersihkan file cache unduhan atau media sementara kapan saja.")
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.scanning_storage {
+                        ui.spinner();
+                    } else if ui.add(secondary_button("Hitung Ulang", pal)).clicked() {
+                        self.storage_feedback = None;
+                        self.start_scan_storage(ctx);
+                    }
+                });
+            });
+
+            if let Some(ref msg) = self.storage_feedback {
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).size(11.5).strong().color(STATUS_GREEN));
+            }
+        });
+
+        ui.add_space(8.0);
+        if let Some(ref b) = self.storage_breakdown.clone() {
+            settings_card(pal).show(ui, |ui| {
+                let rows = [
+                    (
+                        "Cache Unduhan & File Sementara",
+                        b.download_cache,
+                        "File .part, .ytdl, subtitle mentah, & sisa pembaruan.",
+                    ),
+                    (
+                        "Cache Media Editor (Video Dasar)",
+                        b.editor_media_cache,
+                        "Salinan klip dasar untuk edit ulang caption tanpa unduh ulang.",
+                    ),
+                    (
+                        "Alat Inti & Model Whisper AI",
+                        b.tools_bin_and_models,
+                        "yt-dlp, ffmpeg, deno, whisper-cli & model transkripsi .bin.",
+                    ),
+                    (
+                        "AI Lokal (Ollama & Model LLM)",
+                        b.local_ai_ollama,
+                        "Runtime Ollama portable & bobot model LLM lokal.",
+                    ),
+                    (
+                        "Folder Output Video Hasil",
+                        b.output_folder,
+                        "Total ukuran seluruh klip & video jadi di folder tujuan utama.",
+                    ),
+                ];
+
+                for (title, cat, desc) in rows {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(title).size(12.5).strong().color(pal.text));
+                            ui.label(RichText::new(desc).size(11.0).color(pal.micro));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({} file)",
+                                    format_bytes_human(cat.bytes),
+                                    cat.file_count
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .strong()
+                                .color(pal.accent),
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+
+                if b.total_disk_bytes > 0 {
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let used = b.total_disk_bytes.saturating_sub(b.free_disk_bytes);
+                    let frac = (used as f64 / b.total_disk_bytes as f64) as f32;
+                    ui.label(
+                        RichText::new(format!(
+                            "Sisa ruang disk kosong: {} dari {}",
+                            format_bytes_human(b.free_disk_bytes),
+                            format_bytes_human(b.total_disk_bytes)
+                        ))
+                        .size(11.5)
+                        .color(pal.muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(egui::ProgressBar::new(frac.clamp(0.0, 1.0)).fill(STATUS_CYAN));
+                }
+            });
+
+            ui.add_space(8.0);
+            settings_card(pal).show(ui, |ui| {
+                ui.label(
+                    RichText::new("Tindakan Pembersihan Aman")
+                        .size(13.0)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(lime_button("Bersihkan Cache Unduhan")).clicked() {
+                        let res = clean_download_cache(&self.config.download_dir);
+                        self.storage_feedback = Some(format!(
+                            "✓ Cache unduhan dibersihkan ({} file, membebaskan {}).",
+                            res.deleted_files,
+                            format_bytes_human(res.freed_bytes)
+                        ));
+                        self.start_scan_storage(ctx);
+                    }
+                    if ui
+                        .add(secondary_button("Bersihkan Cache Media Tak Terpakai", pal))
+                        .clicked()
+                    {
+                        let active_ids: HashSet<String> =
+                            self.projects.iter().map(|p| p.id.clone()).collect();
+                        let res = clean_editor_media_cache(&active_ids, false);
+                        self.storage_feedback = Some(format!(
+                            "✓ Cache media tak terpakai dibersihkan ({} file, membebaskan {}).",
+                            res.deleted_files,
+                            format_bytes_human(res.freed_bytes)
+                        ));
+                        self.start_scan_storage(ctx);
+                    }
+                    if ui
+                        .add(secondary_button("Hapus Semua Cache Media Editor", pal))
+                        .clicked()
+                    {
+                        let empty = HashSet::new();
+                        let res = clean_editor_media_cache(&empty, true);
+                        self.storage_feedback = Some(format!(
+                            "✓ Seluruh cache media Editor dibersihkan ({} file, membebaskan {}).",
+                            res.deleted_files,
+                            format_bytes_human(res.freed_bytes)
+                        ));
+                        self.start_scan_storage(ctx);
+                    }
+                });
+            });
+        }
+    }
+
     fn render_settings_general_tab(
         &mut self,
         ui: &mut egui::Ui,
+        ctx: &egui::Context,
         pal: &Palette,
         config_changed: &mut bool,
     ) {
@@ -7083,6 +9109,50 @@ impl ClipperApp {
                     }
                 });
             });
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.copy_to_export_dir, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new("Folder Export Sendiri (Salin Otomatis Klip Jadi)")
+                        .size(13.0)
+                        .strong()
+                        .color(pal.text),
+                );
+            });
+            ui.add_space(4.0);
+            let exp_txt = self
+                .config
+                .custom_export_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Belum dipilih".to_string());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(exp_txt).monospace().size(11.5).color(pal.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(ref exp_dir) = self.config.custom_export_dir {
+                        if ui.add(secondary_button("Buka Export", pal)).clicked() {
+                            open_folder_in_explorer(exp_dir);
+                        }
+                    }
+                    if ui.add(secondary_button("Pilih Folder Export...", pal)).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.config.custom_export_dir = Some(dir);
+                            self.config.copy_to_export_dir = true;
+                            *config_changed = true;
+                        }
+                    }
+                });
+            });
+            ui.label(
+                RichText::new("Setiap klip yang selesai dirender atau diekspor ulang dari Editor langsung disalin ke folder ini (bersama file .srt jika ada).")
+                    .size(11.0)
+                    .color(pal.micro),
+            );
         });
 
         ui.add_space(8.0);
@@ -7182,6 +9252,102 @@ impl ClipperApp {
                     )
                     .size(12.0)
                     .color(pal.text),
+                );
+            });
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("Pembaruan Aplikasi (Saat ini: v{APP_VERSION})"))
+                            .size(13.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    if self.checking_update {
+                        ui.label(
+                            RichText::new("Memeriksa rilis terbaru di GitHub...")
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
+                    } else if let Some(ref upd) = self.available_update {
+                        ui.label(
+                            RichText::new(format!(
+                                "✓ Tersedia versi baru: v{} ({})",
+                                upd.version, upd.asset_name
+                            ))
+                            .size(11.5)
+                            .strong()
+                            .color(STATUS_GREEN),
+                        );
+                    } else if self.last_update_check_done && self.update_error.is_none() {
+                        ui.label(
+                            RichText::new("✓ Anda sudah menggunakan Clipper versi terbaru.")
+                                .size(11.5)
+                                .color(STATUS_GREEN),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Unduh & pasang versi baru langsung dari dalam aplikasi.")
+                                .size(11.5)
+                                .color(pal.muted),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.checking_update || self.downloading_update {
+                        ui.spinner();
+                    } else if self.available_update.is_some() {
+                        if ui.add(lime_button("Unduh & Pasang Sekarang")).clicked() {
+                            self.start_download_update(ctx);
+                        }
+                        if ui.add(secondary_button("Cek Ulang", pal)).clicked() {
+                            self.start_check_for_update(ctx);
+                        }
+                    } else if ui.add(secondary_button("Cek Pembaruan", pal)).clicked() {
+                        self.start_check_for_update(ctx);
+                    }
+                });
+            });
+
+            if self.downloading_update {
+                ui.add_space(6.0);
+                let frac = self.update_progress_pct.unwrap_or(0.0) / 100.0;
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(pal.accent)
+                        .text(self.update_status_text.clone()),
+                );
+            }
+            if let Some(ref upd) = self.available_update {
+                if !upd.release_notes.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.control_border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            let notes: String = upd.release_notes.chars().take(400).collect();
+                            ui.label(RichText::new(notes).size(11.0).color(pal.muted));
+                        });
+                }
+            }
+            if let Some(ref err) = self.update_error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(err).size(11.5).color(STATUS_RED));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut self.config.auto_check_updates, pal).changed() {
+                    *config_changed = true;
+                }
+                ui.label(
+                    RichText::new("Otomatis cek pembaruan saat Clipper dibuka")
+                        .size(11.5)
+                        .color(pal.text),
                 );
             });
         });
@@ -8446,23 +10612,34 @@ impl ClipperApp {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let play_lbl = match snap.state {
-                            PlaybackState::Playing => "⏸ Jeda",
-                            PlaybackState::Paused => "▶ Lanjut",
-                            PlaybackState::Buffering => "⏳ Muat",
-                            _ => "▶ Play Clip",
-                        };
-                        let play_btn = egui::Button::new(
-                            RichText::new(play_lbl)
-                                .size(12.0)
-                                .strong()
-                                .color(pal.accent_text),
-                        )
-                        .fill(pal.accent)
-                        .corner_radius(CornerRadius::same(6));
-                        if ui.add_enabled(can_play, play_btn).clicked() {
-                            self.toggle_preview_playback(ctx);
-                        }
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let is_playing = matches!(snap.state, PlaybackState::Playing);
+                        let is_buf = matches!(snap.state, PlaybackState::Buffering);
+                        ui.add_enabled_ui(can_play, |ui| {
+                            if is_buf {
+                                ui.spinner();
+                            } else if vector_icon_button(
+                                ui,
+                                if is_playing {
+                                    MediaIcon::Pause
+                                } else {
+                                    MediaIcon::Play
+                                },
+                                Vec2::new(34.0, 28.0),
+                                false,
+                                true,
+                                pal,
+                            )
+                            .on_hover_text(if is_playing {
+                                "Jeda (Spasi)"
+                            } else {
+                                "Putar / Lanjut (Spasi)"
+                            })
+                            .clicked()
+                            {
+                                self.toggle_preview_playback(ctx);
+                            }
+                        });
                         if ui
                             .add_enabled(can_play, egui::Button::new("-5d"))
                             .on_hover_text("Mundur 5 detik")
@@ -8480,21 +10657,54 @@ impl ClipperApp {
                                 Some((cur_pos + 5.0).min((range_e - 0.5).max(range_s))),
                             );
                         }
-                        if ui.add_enabled(player_active, egui::Button::new("■ Stop")).clicked() {
-                            self.stop_preview_playback();
-                        }
-                        if ui
-                            .button(if self.preview_muted {
-                                "🔇 Bisu"
-                            } else {
-                                "🔊 Audio"
-                            })
+                        ui.add_enabled_ui(player_active, |ui| {
+                            if vector_icon_button(
+                                ui,
+                                MediaIcon::Stop,
+                                Vec2::new(28.0, 28.0),
+                                false,
+                                false,
+                                pal,
+                            )
+                            .on_hover_text("Hentikan preview")
                             .clicked()
+                            {
+                                self.stop_preview_playback();
+                            }
+                        });
+                        if vector_icon_button(
+                            ui,
+                            if self.preview_muted {
+                                MediaIcon::VolumeOff
+                            } else {
+                                MediaIcon::VolumeOn
+                            },
+                            Vec2::new(28.0, 28.0),
+                            false,
+                            false,
+                            pal,
+                        )
+                        .on_hover_text(if self.preview_muted {
+                            "Nyalakan audio"
+                        } else {
+                            "Bisukan audio"
+                        })
+                        .clicked()
                         {
                             self.preview_muted = !self.preview_muted;
                             self.preview_player.set_muted(self.preview_muted);
                         }
-                        if ui.selectable_label(self.preview_loop, "🔁 Loop").clicked() {
+                        if vector_icon_button(
+                            ui,
+                            MediaIcon::Loop,
+                            Vec2::new(28.0, 28.0),
+                            self.preview_loop,
+                            false,
+                            pal,
+                        )
+                        .on_hover_text("Putar berulang (Loop)")
+                        .clicked()
+                        {
                             self.preview_loop = !self.preview_loop;
                         }
 
@@ -8522,6 +10732,8 @@ impl ClipperApp {
 
 impl Drop for ClipperApp {
     fn drop(&mut self) {
+        self.tick_editor_autosave(true);
+        self.editor.stop_playback();
         shutdown_managed_ollama();
     }
 }
@@ -8530,6 +10742,9 @@ impl eframe::App for ClipperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_bg_messages(ctx);
         self.poll_preview_player(ctx);
+        let ff_opt = self.tools.ffmpeg.path.clone();
+        self.editor.poll_playback(ff_opt.as_ref(), ctx);
+        self.tick_editor_autosave(false);
         let pal = Palette::dark();
         let tools_locked = !self.tools.required_tools_ready();
 
@@ -8553,42 +10768,74 @@ impl eframe::App for ClipperApp {
         };
         if !tools_locked {
             if let Some(path) = dropped_files.into_iter().find_map(|f| f.path) {
-                self.active_tab = ActiveTab::Home;
-                self.start_probe_local_video(ctx, path);
+                if self.active_tab == ActiveTab::Editor {
+                    if EditorViewState::is_supported_photo_path(&path) {
+                        if let Err(err) = self.editor.add_photo_overlay(ctx, path) {
+                            self.editor.photo_import_notice = Some((false, err));
+                        }
+                    } else {
+                        self.editor.photo_import_notice = Some((
+                            false,
+                            "Impor video eksternal dinonaktifkan di Editor. Hanya file foto (PNG, JPG, WEBP) yang dapat ditambahkan.".to_string(),
+                        ));
+                    }
+                } else {
+                    self.active_tab = ActiveTab::Home;
+                    self.start_probe_local_video(ctx, path);
+                }
             }
         }
 
         self.render_sidebar(ctx, &pal);
         self.render_topbar(ctx, &pal);
 
+        let is_editor_full = !tools_locked && self.active_tab == ActiveTab::Editor;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(pal.canvas)
-                    .inner_margin(Margin::same(16)),
+                    .inner_margin(Margin::same(if is_editor_full { 10 } else { 16 })),
             )
             .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.active_tab == ActiveTab::Faq {
-                            self.render_faq_tab(ui, ctx, &pal);
-                        } else if tools_locked {
-                            self.render_required_tools_lock_screen(ui, ctx, &pal);
-                        } else {
-                            self.render_tool_alert_strip(ui, ctx, &pal);
-                            match self.active_tab {
-                                ActiveTab::Home => self.render_home_tab(ui, ctx, &pal),
-                                ActiveTab::Queue => self.render_queue_tab(ui, ctx, &pal),
-                                ActiveTab::Results => self.render_results_tab(ui, &pal),
-                                ActiveTab::Logs => self.render_logs_tab(ui, &pal),
-                                ActiveTab::Faq => self.render_faq_tab(ui, ctx, &pal),
+                if is_editor_full {
+                    self.render_tool_alert_strip(ui, ctx, &pal);
+                    self.render_editor_tab(ui, ctx, &pal);
+                } else {
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if self.active_tab == ActiveTab::Faq {
+                                self.render_faq_tab(ui, ctx, &pal);
+                            } else if tools_locked {
+                                self.render_required_tools_lock_screen(ui, ctx, &pal);
+                            } else {
+                                self.render_tool_alert_strip(ui, ctx, &pal);
+                                match self.active_tab {
+                                    ActiveTab::Home => self.render_home_tab(ui, ctx, &pal),
+                                    ActiveTab::Queue => self.render_queue_tab(ui, ctx, &pal),
+                                    ActiveTab::Results => self.render_results_tab(ui, &pal),
+                                    ActiveTab::Projects => self.render_projects_tab(ui, ctx, &pal),
+                                    ActiveTab::Editor => self.render_editor_tab(ui, ctx, &pal),
+                                    ActiveTab::Logs => self.render_logs_tab(ui, &pal),
+                                    ActiveTab::Faq => self.render_faq_tab(ui, ctx, &pal),
+                                }
                             }
-                        }
-                    });
+                        });
+                }
             });
 
         if !tools_locked && hovering_files && !self.is_downloading() && !self.fetching_info {
+            let (drop_title, drop_sub) = if self.active_tab == ActiveTab::Editor {
+                (
+                    "Lepaskan foto overlay di sini",
+                    "Mendukung PNG, JPG, JPEG, WEBP (impor video dinonaktifkan di Editor)",
+                )
+            } else {
+                (
+                    "Lepaskan file video / audio di sini",
+                    "Mendukung MP4, MKV, MOV, WEBM, AVI, MP3, M4A",
+                )
+            };
             egui::Area::new(egui::Id::new("drop_overlay"))
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -8601,14 +10848,14 @@ impl eframe::App for ClipperApp {
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("Lepaskan file video / audio di sini")
+                                    RichText::new(drop_title)
                                         .size(16.0)
                                         .strong()
                                         .color(pal.accent),
                                 );
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("Mendukung MP4, MKV, MOV, WEBM, AVI, MP3, M4A")
+                                    RichText::new(drop_sub)
                                         .size(12.0)
                                         .color(pal.muted),
                                 );
@@ -8823,7 +11070,7 @@ impl ClipperApp {
                                 .size(11.5)
                                 .color(pal.accent),
                         )
-                        .width(68.0)
+                        .width(122.0)
                         .show_ui(ui, |ui| {
                             for l in SubtitleLang::ALL {
                                 if ui

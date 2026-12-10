@@ -15,13 +15,57 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const PREVIEW_W: usize = 480;
 pub const PREVIEW_H: usize = 270;
+pub const PORTRAIT_PREVIEW_W: usize = 270;
+pub const PORTRAIT_PREVIEW_H: usize = 480;
 const PREVIEW_FPS: f64 = 24.0;
-const FRAME_BYTES: usize = PREVIEW_W * PREVIEW_H * 4;
 const AUDIO_SAMPLE_RATE: u32 = 44_100;
 const AUDIO_CHANNELS: u16 = 2;
 const AUDIO_BITS: u16 = 16;
 const AUDIO_BUF_COUNT: usize = 8;
 const AUDIO_CHUNK_BYTES: usize = 16_384;
+
+#[derive(Debug, Clone)]
+pub struct PreviewStartOptions {
+    pub width: usize,
+    pub height: usize,
+    pub vf_prefix: Option<String>,
+    pub work_dir: Option<PathBuf>,
+}
+
+impl PreviewStartOptions {
+    pub fn landscape() -> Self {
+        Self {
+            width: PREVIEW_W,
+            height: PREVIEW_H,
+            vf_prefix: None,
+            work_dir: None,
+        }
+    }
+
+    pub fn portrait() -> Self {
+        Self {
+            width: PORTRAIT_PREVIEW_W,
+            height: PORTRAIT_PREVIEW_H,
+            vf_prefix: None,
+            work_dir: None,
+        }
+    }
+
+    pub fn for_aspect(is_vertical: bool, vf_prefix: Option<String>, work_dir: Option<PathBuf>) -> Self {
+        let mut opt = if is_vertical {
+            Self::portrait()
+        } else {
+            Self::landscape()
+        };
+        opt.vf_prefix = vf_prefix;
+        opt.work_dir = work_dir;
+        opt
+    }
+
+    pub fn frame_bytes(&self) -> usize {
+        self.width.max(16) * self.height.max(16) * 4
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum PreviewMediaSource {
@@ -224,6 +268,8 @@ impl SyncClock {
 struct ActiveSession {
     id: u64,
     end_sec: f64,
+    frame_w: usize,
+    frame_h: usize,
     shared: Arc<SharedPlaybackState>,
     sync: Arc<SyncClock>,
 }
@@ -247,6 +293,7 @@ impl PreviewPlayer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         ffmpeg_path: PathBuf,
@@ -257,7 +304,34 @@ impl PreviewPlayer {
         muted: bool,
         ctx: egui::Context,
     ) {
+        self.start_with_options(
+            ffmpeg_path,
+            source,
+            start_sec,
+            end_sec,
+            seek_to_sec,
+            muted,
+            PreviewStartOptions::landscape(),
+            ctx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_options(
+        &mut self,
+        ffmpeg_path: PathBuf,
+        source: PreviewMediaSource,
+        start_sec: f64,
+        end_sec: f64,
+        seek_to_sec: f64,
+        muted: bool,
+        mut options: PreviewStartOptions,
+        ctx: egui::Context,
+    ) {
         self.stop();
+
+        options.width = options.width.max(16);
+        options.height = options.height.max(16);
 
         let range_start = start_sec.max(0.0);
         let range_end = end_sec.max(range_start + 0.5);
@@ -286,6 +360,9 @@ impl PreviewPlayer {
             ),
         };
 
+        let frame_w = options.width;
+        let frame_h = options.height;
+
         // Video decoder thread
         {
             let ff = ffmpeg_path.clone();
@@ -295,8 +372,17 @@ impl PreviewPlayer {
             let ua = ua.clone();
             thread::spawn(move || {
                 run_video_thread(
-                    ff, &video_url, is_stream, ua.as_deref(), origin_sec, play_dur, range_end,
-                    shared, sync, ctx,
+                    ff,
+                    &video_url,
+                    is_stream,
+                    ua.as_deref(),
+                    origin_sec,
+                    play_dur,
+                    range_end,
+                    options,
+                    shared,
+                    sync,
+                    ctx,
                 );
             });
         }
@@ -323,6 +409,8 @@ impl PreviewPlayer {
         self.session = Some(ActiveSession {
             id,
             end_sec: range_end,
+            frame_w,
+            frame_h,
             shared,
             sync,
         });
@@ -388,14 +476,23 @@ impl PreviewPlayer {
     }
 
     pub fn take_frame_if_newer(&self, last_seq: u64) -> Option<(u64, Vec<u8>)> {
+        let (seq, frame, _) = self.take_frame_with_dims_if_newer(last_seq)?;
+        Some((seq, frame))
+    }
+
+    pub fn take_frame_with_dims_if_newer(
+        &self,
+        last_seq: u64,
+    ) -> Option<(u64, Vec<u8>, [usize; 2])> {
         let sess = self.session.as_ref()?;
         let cur_seq = sess.shared.frame_seq.load(Ordering::Acquire);
         if cur_seq == 0 || cur_seq == last_seq {
             return None;
         }
+        let expected_bytes = sess.frame_w * sess.frame_h * 4;
         let frame = sess.shared.latest_frame.lock().ok()?.clone();
-        if frame.len() == FRAME_BYTES {
-            Some((cur_seq, frame))
+        if frame.len() == expected_bytes {
+            Some((cur_seq, frame, [sess.frame_w, sess.frame_h]))
         } else {
             None
         }
@@ -431,6 +528,27 @@ pub fn build_preview_ffmpeg_args(
     play_dur: f64,
     kind: PreviewFfmpegKind,
 ) -> Vec<String> {
+    build_preview_ffmpeg_args_with_options(
+        input_target,
+        is_remote_stream,
+        user_agent,
+        origin_sec,
+        play_dur,
+        kind,
+        &PreviewStartOptions::landscape(),
+    )
+}
+
+/// Builds FFmpeg CLI arguments with custom output width/height and optional framing video filter.
+pub fn build_preview_ffmpeg_args_with_options(
+    input_target: &str,
+    is_remote_stream: bool,
+    user_agent: Option<&str>,
+    origin_sec: f64,
+    play_dur: f64,
+    kind: PreviewFfmpegKind,
+    options: &PreviewStartOptions,
+) -> Vec<String> {
     let mut args = vec!["-hide_banner".to_string(), "-loglevel".to_string(), "error".to_string()];
 
     if is_remote_stream {
@@ -463,12 +581,19 @@ pub fn build_preview_ffmpeg_args(
 
     match kind {
         PreviewFfmpegKind::VideoRgba => {
+            let w = options.width.max(16);
+            let h = options.height.max(16);
+            let scale_pad = format!(
+                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black"
+            );
+            let vf = match options.vf_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(prefix) => format!("{prefix},{scale_pad}"),
+                None => scale_pad,
+            };
             args.extend([
                 "-an".to_string(),
                 "-vf".to_string(),
-                format!(
-                    "scale={PREVIEW_W}:{PREVIEW_H}:force_original_aspect_ratio=decrease,pad={PREVIEW_W}:{PREVIEW_H}:(ow-iw)/2:(oh-ih)/2:black"
-                ),
+                vf,
                 "-r".to_string(),
                 format!("{PREVIEW_FPS:.0}"),
                 "-f".to_string(),
@@ -504,21 +629,28 @@ fn run_video_thread(
     origin_sec: f64,
     play_dur: f64,
     range_end: f64,
+    options: PreviewStartOptions,
     shared: Arc<SharedPlaybackState>,
     sync: Arc<SyncClock>,
     ctx: egui::Context,
 ) {
-    let args = build_preview_ffmpeg_args(
+    let args = build_preview_ffmpeg_args_with_options(
         input_target,
         is_stream,
         user_agent,
         origin_sec,
         play_dur,
         PreviewFfmpegKind::VideoRgba,
+        &options,
     );
 
     let mut cmd = Command::new(&ffmpeg_path);
     cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(ref wd) = options.work_dir {
+        if wd.is_dir() {
+            cmd.current_dir(wd);
+        }
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -547,7 +679,7 @@ fn run_video_thread(
         *guard = Some(child);
     }
 
-    let mut frame_buf = vec![0u8; FRAME_BYTES];
+    let mut frame_buf = vec![0u8; options.frame_bytes()];
     if !read_exact_or_stop(&mut stdout, &mut frame_buf, &shared.stop) {
         drop(stdout);
         sync.stop();
@@ -1182,6 +1314,8 @@ mod tests {
             session: Some(ActiveSession {
                 id: 1,
                 end_sec: 40.0,
+                frame_w: PREVIEW_W,
+                frame_h: PREVIEW_H,
                 shared: Arc::clone(&shared),
                 sync: Arc::clone(&sync),
             }),
@@ -1192,5 +1326,28 @@ mod tests {
         player.stop();
         assert!(t0.elapsed() < Duration::from_millis(50));
         assert!(handle.join().is_ok());
+    }
+
+    #[test]
+    fn test_portrait_preview_args_with_vf_prefix() {
+        let opt = PreviewStartOptions::for_aspect(
+            true,
+            Some("crop=1080:1920".to_string()),
+            None,
+        );
+        assert_eq!(opt.width, PORTRAIT_PREVIEW_W);
+        assert_eq!(opt.height, PORTRAIT_PREVIEW_H);
+        assert_eq!(opt.frame_bytes(), PORTRAIT_PREVIEW_W * PORTRAIT_PREVIEW_H * 4);
+        let args = build_preview_ffmpeg_args_with_options(
+            "clip.mp4",
+            false,
+            None,
+            0.0,
+            10.0,
+            PreviewFfmpegKind::VideoRgba,
+            &opt,
+        );
+        let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
+        assert!(args[vf_pos + 1].starts_with("crop=1080:1920,scale=270:480"));
     }
 }

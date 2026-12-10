@@ -41,15 +41,17 @@ pub enum VideoEncoderPreference {
     Nvenc,
     Amf,
     Qsv,
+    VideoToolbox,
     Cpu,
 }
 
 impl VideoEncoderPreference {
-    pub const ALL: [VideoEncoderPreference; 5] = [
+    pub const ALL: [VideoEncoderPreference; 6] = [
         VideoEncoderPreference::Auto,
         VideoEncoderPreference::Nvenc,
         VideoEncoderPreference::Amf,
         VideoEncoderPreference::Qsv,
+        VideoEncoderPreference::VideoToolbox,
         VideoEncoderPreference::Cpu,
     ];
 
@@ -59,6 +61,7 @@ impl VideoEncoderPreference {
             VideoEncoderPreference::Nvenc => "NVIDIA GPU (NVENC)",
             VideoEncoderPreference::Amf => "AMD GPU (AMF)",
             VideoEncoderPreference::Qsv => "Intel GPU (QuickSync)",
+            VideoEncoderPreference::VideoToolbox => "Apple GPU (VideoToolbox)",
             VideoEncoderPreference::Cpu => "CPU (libx264)",
         }
     }
@@ -311,53 +314,498 @@ impl SubtitleMode {
     }
 }
 
-/// Preferred subtitle / speech language priority.
+/// Preferred subtitle / speech language priority (Auto + 16 languages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SubtitleLang {
+    #[serde(alias = "auto")]
+    Auto,
     #[default]
     Id,
-    IdEn,
     En,
+    IdEn,
+    Ms,
+    Ja,
+    Ko,
+    Zh,
+    Th,
+    Vi,
+    Tl,
+    Es,
+    Pt,
+    Fr,
+    De,
+    Hi,
+    Ar,
 }
 
 impl SubtitleLang {
-    pub const ALL: [SubtitleLang; 3] = [SubtitleLang::Id, SubtitleLang::IdEn, SubtitleLang::En];
+    /// Auto detection + 16 supported subtitle/speech languages (legacy `IdEn` preserved for older configs).
+    pub const ALL: [SubtitleLang; 17] = [
+        SubtitleLang::Auto,
+        SubtitleLang::Id,
+        SubtitleLang::En,
+        SubtitleLang::Ms,
+        SubtitleLang::Ja,
+        SubtitleLang::Ko,
+        SubtitleLang::Zh,
+        SubtitleLang::Th,
+        SubtitleLang::Vi,
+        SubtitleLang::Tl,
+        SubtitleLang::Es,
+        SubtitleLang::Pt,
+        SubtitleLang::Fr,
+        SubtitleLang::De,
+        SubtitleLang::Hi,
+        SubtitleLang::Ar,
+        SubtitleLang::IdEn,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            SubtitleLang::Auto => "Deteksi Otomatis",
             SubtitleLang::Id => "Indonesia",
-            SubtitleLang::IdEn => "ID / EN",
             SubtitleLang::En => "Inggris",
+            SubtitleLang::IdEn => "ID / EN (Campuran)",
+            SubtitleLang::Ms => "Malaysia",
+            SubtitleLang::Ja => "Jepang",
+            SubtitleLang::Ko => "Korea",
+            SubtitleLang::Zh => "Mandarin",
+            SubtitleLang::Th => "Thailand",
+            SubtitleLang::Vi => "Vietnam",
+            SubtitleLang::Tl => "Filipino",
+            SubtitleLang::Es => "Spanyol",
+            SubtitleLang::Pt => "Portugis",
+            SubtitleLang::Fr => "Prancis",
+            SubtitleLang::De => "Jerman",
+            SubtitleLang::Hi => "Hindi",
+            SubtitleLang::Ar => "Arab",
         }
     }
 
     pub fn ytdlp_code(self) -> &'static str {
         match self {
+            SubtitleLang::Auto | SubtitleLang::IdEn => "id,en",
             SubtitleLang::Id => "id",
-            SubtitleLang::IdEn => "id,en",
             SubtitleLang::En => "en",
+            SubtitleLang::Ms => "ms,id",
+            SubtitleLang::Ja => "ja",
+            SubtitleLang::Ko => "ko",
+            SubtitleLang::Zh => "zh-Hans,zh-Hant,zh",
+            SubtitleLang::Th => "th",
+            SubtitleLang::Vi => "vi",
+            SubtitleLang::Tl => "tl,fil",
+            SubtitleLang::Es => "es",
+            SubtitleLang::Pt => "pt",
+            SubtitleLang::Fr => "fr",
+            SubtitleLang::De => "de",
+            SubtitleLang::Hi => "hi",
+            SubtitleLang::Ar => "ar",
         }
     }
 
     pub fn whisper_code(self) -> &'static str {
         match self {
+            SubtitleLang::Auto | SubtitleLang::IdEn => "auto",
             SubtitleLang::Id => "id",
-            SubtitleLang::IdEn => "auto",
             SubtitleLang::En => "en",
+            SubtitleLang::Ms => "ms",
+            SubtitleLang::Ja => "ja",
+            SubtitleLang::Ko => "ko",
+            SubtitleLang::Zh => "zh",
+            SubtitleLang::Th => "th",
+            SubtitleLang::Vi => "vi",
+            SubtitleLang::Tl => "tl",
+            SubtitleLang::Es => "es",
+            SubtitleLang::Pt => "pt",
+            SubtitleLang::Fr => "fr",
+            SubtitleLang::De => "de",
+            SubtitleLang::Hi => "hi",
+            SubtitleLang::Ar => "ar",
         }
     }
 
+    #[allow(dead_code)]
     pub fn whisper_prompt(self) -> &'static str {
         match self {
+            SubtitleLang::Auto => {
+                "Accurate transcription with natural punctuation in the spoken language."
+            }
             SubtitleLang::Id => {
                 "Transkripsi percakapan bahasa Indonesia yang jelas, natural, dengan ejaan yang benar."
+            }
+            SubtitleLang::En => {
+                "Clear and accurate English transcription with natural punctuation."
             }
             SubtitleLang::IdEn => {
                 "Transkripsi percakapan bahasa Indonesia dan Inggris yang jelas dan akurat."
             }
-            SubtitleLang::En => "Clear and accurate English transcription with natural punctuation.",
+            SubtitleLang::Ms => {
+                "Transkripsi perbualan bahasa Melayu yang jelas, semula jadi dan tepat."
+            }
+            SubtitleLang::Ja => "自然で正確な日本語の書き起こしです。",
+            SubtitleLang::Ko => "자연스럽고 정확한 한국어 음성 받아쓰기입니다.",
+            SubtitleLang::Zh => "清晰准确的中文语音转录，带有自然标点符号。",
+            SubtitleLang::Th => "การถอดเสียงภาษาไทยที่ชัดเจนและถูกต้อง",
+            SubtitleLang::Vi => "Bản chép lời tiếng Việt rõ ràng, tự nhiên và chính xác.",
+            SubtitleLang::Tl => "Malinaw at tumpak na transkripsyon sa wikang Filipino.",
+            SubtitleLang::Es => "Transcripción clara y precisa en español con puntuación natural.",
+            SubtitleLang::Pt => "Transcrição clara e precisa em português com pontuação natural.",
+            SubtitleLang::Fr => "Transcription claire et précise en français avec ponctuation naturelle.",
+            SubtitleLang::De => "Klare und genaue deutsche Transkription mit natürlicher Zeichensetzung.",
+            SubtitleLang::Hi => "स्पष्ट और सटीक हिंदी प्रतिलेखन।",
+            SubtitleLang::Ar => "نسخ صوتي عربي واضح ودقيق مع علامات ترقيم طبيعية.",
         }
     }
+}
+
+/// Visual preset for animated burned-in subtitles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SubtitleStylePreset {
+    #[default]
+    TikTokViral,
+    ClassicKaraoke,
+    Minimalist,
+    WordPop,
+}
+
+impl SubtitleStylePreset {
+    pub const ALL: [SubtitleStylePreset; 4] = [
+        SubtitleStylePreset::TikTokViral,
+        SubtitleStylePreset::ClassicKaraoke,
+        SubtitleStylePreset::Minimalist,
+        SubtitleStylePreset::WordPop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubtitleStylePreset::TikTokViral => "TikTok Viral",
+            SubtitleStylePreset::ClassicKaraoke => "Classic Karaoke",
+            SubtitleStylePreset::Minimalist => "Minimalist",
+            SubtitleStylePreset::WordPop => "Word Pop",
+        }
+    }
+
+    pub fn short_desc(self) -> &'static str {
+        match self {
+            SubtitleStylePreset::TikTokViral => {
+                "Kapital tebal kuning menyala — maksimal retensi Shorts/Reels"
+            }
+            SubtitleStylePreset::ClassicKaraoke => {
+                "Sorot hijau lime bersih dengan kontras outline kuat"
+            }
+            SubtitleStylePreset::Minimalist => {
+                "Tipis elegan per kalimat — cocok untuk podcast & edukasi"
+            }
+            SubtitleStylePreset::WordPop => {
+                "1 kata besar berenergi tinggi di tengah-bawah layar"
+            }
+        }
+    }
+}
+
+/// Word/phrase reveal behavior for subtitles in preview and FFmpeg ASS export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SubtitleDisplayMode {
+    PerWord,
+    #[default]
+    KaraokePhrase,
+    Cumulative,
+    StaticSentence,
+}
+
+impl SubtitleDisplayMode {
+    pub const ALL: [SubtitleDisplayMode; 4] = [
+        SubtitleDisplayMode::PerWord,
+        SubtitleDisplayMode::KaraokePhrase,
+        SubtitleDisplayMode::Cumulative,
+        SubtitleDisplayMode::StaticSentence,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SubtitleDisplayMode::PerWord => "Per Kata",
+            SubtitleDisplayMode::KaraokePhrase => "Karaoke Frasa",
+            SubtitleDisplayMode::Cumulative => "Kumulatif",
+            SubtitleDisplayMode::StaticSentence => "Statis Kalimat",
+        }
+    }
+
+    pub fn short_desc(self) -> &'static str {
+        match self {
+            SubtitleDisplayMode::PerWord => "Tampilkan satu kata aktif per momen",
+            SubtitleDisplayMode::KaraokePhrase => "2–4 kata tampil, kata aktif tersorot warna",
+            SubtitleDisplayMode::Cumulative => "Kata muncul satu per satu lalu menumpuk jadi frasa",
+            SubtitleDisplayMode::StaticSentence => "Satu kalimat utuh statis per segmen",
+        }
+    }
+}
+
+/// Full visual & timing customization for burned-in subtitles (used by Renderer and Editor).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubtitleStyleConfig {
+    pub preset: SubtitleStylePreset,
+    pub display_mode: SubtitleDisplayMode,
+    pub font_name: String,
+    pub font_size: u16,
+    pub bold: bool,
+    pub uppercase: bool,
+    pub text_color: [u8; 3],
+    pub highlight_color: [u8; 3],
+    pub outline_color: [u8; 3],
+    pub outline_width: f32,
+    pub shadow_depth: f32,
+    pub box_width_pct: f32,
+    pub pos_x_pct: f32,
+    pub pos_y_pct: f32,
+    pub timing_offset_sec: f64,
+}
+
+impl Default for SubtitleStyleConfig {
+    fn default() -> Self {
+        Self::from_preset(SubtitleStylePreset::TikTokViral)
+    }
+}
+
+impl SubtitleStyleConfig {
+    pub const RECOMMENDED_FONTS: &'static [&'static str] = &[
+        "Arial",
+        "Impact",
+        "Segoe UI",
+        "Verdana",
+        "Trebuchet MS",
+        "Tahoma",
+        "Calibri",
+    ];
+
+    pub fn from_preset(preset: SubtitleStylePreset) -> Self {
+        match preset {
+            SubtitleStylePreset::TikTokViral => Self {
+                preset,
+                display_mode: SubtitleDisplayMode::KaraokePhrase,
+                font_name: "Impact".to_string(),
+                font_size: 72,
+                bold: true,
+                uppercase: true,
+                text_color: [255, 255, 255],
+                highlight_color: [255, 230, 0],
+                outline_color: [0, 0, 0],
+                outline_width: 6.0,
+                shadow_depth: 3.0,
+                box_width_pct: 84.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 78.0,
+                timing_offset_sec: 0.0,
+            },
+            SubtitleStylePreset::ClassicKaraoke => Self {
+                preset,
+                display_mode: SubtitleDisplayMode::KaraokePhrase,
+                font_name: "Arial".to_string(),
+                font_size: 64,
+                bold: true,
+                uppercase: false,
+                text_color: [255, 255, 255],
+                highlight_color: [218, 248, 56],
+                outline_color: [0, 0, 0],
+                outline_width: 4.5,
+                shadow_depth: 2.0,
+                box_width_pct: 86.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 82.0,
+                timing_offset_sec: 0.0,
+            },
+            SubtitleStylePreset::Minimalist => Self {
+                preset,
+                display_mode: SubtitleDisplayMode::StaticSentence,
+                font_name: "Segoe UI".to_string(),
+                font_size: 52,
+                bold: false,
+                uppercase: false,
+                text_color: [248, 250, 252],
+                highlight_color: [56, 189, 248],
+                outline_color: [15, 23, 42],
+                outline_width: 2.5,
+                shadow_depth: 1.5,
+                box_width_pct: 88.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 84.0,
+                timing_offset_sec: 0.0,
+            },
+            SubtitleStylePreset::WordPop => Self {
+                preset,
+                display_mode: SubtitleDisplayMode::PerWord,
+                font_name: "Impact".to_string(),
+                font_size: 86,
+                bold: true,
+                uppercase: true,
+                text_color: [255, 255, 255],
+                highlight_color: [0, 245, 212],
+                outline_color: [0, 0, 0],
+                outline_width: 7.0,
+                shadow_depth: 3.5,
+                box_width_pct: 78.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 72.0,
+                timing_offset_sec: 0.0,
+            },
+        }
+    }
+
+    /// Applies visual preset defaults while keeping the user's current timing shift intact.
+    pub fn apply_preset(&mut self, preset: SubtitleStylePreset) {
+        let kept_offset = self.timing_offset_sec;
+        *self = Self::from_preset(preset);
+        self.timing_offset_sec = kept_offset;
+    }
+
+    /// Clamps numeric fields within safe rendering bounds.
+    pub fn clamp_fields(&mut self) {
+        self.font_size = self.font_size.clamp(28, 120);
+        self.outline_width = self.outline_width.clamp(0.0, 14.0);
+        self.shadow_depth = self.shadow_depth.clamp(0.0, 8.0);
+        self.box_width_pct = self.box_width_pct.clamp(40.0, 96.0);
+        self.pos_x_pct = self.pos_x_pct.clamp(5.0, 95.0);
+        self.pos_y_pct = self.pos_y_pct.clamp(8.0, 92.0);
+        self.timing_offset_sec = self.timing_offset_sec.clamp(-3.0, 3.0);
+        if self.font_name.trim().is_empty() {
+            self.font_name = "Arial".to_string();
+        }
+    }
+}
+
+/// Ready-to-use CapCut-style visual subtitle template selectable in 1 click inside the Editor.
+#[derive(Debug, Clone)]
+pub struct SubtitleTemplate {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: &'static str,
+    pub sample_words: [&'static str; 2],
+    pub style: SubtitleStyleConfig,
+}
+
+pub fn builtin_subtitle_templates() -> Vec<SubtitleTemplate> {
+    vec![
+        SubtitleTemplate {
+            id: "tiktok_viral",
+            name: "TikTok Viral",
+            category: "Viral",
+            sample_words: ["GOKIL", "BANGET!"],
+            style: SubtitleStyleConfig::from_preset(SubtitleStylePreset::TikTokViral),
+        },
+        SubtitleTemplate {
+            id: "hormozi_pop",
+            name: "Hormozi Pop",
+            category: "Viral",
+            sample_words: ["RAHASIA", "SUKSES"],
+            style: SubtitleStyleConfig {
+                preset: SubtitleStylePreset::WordPop,
+                display_mode: SubtitleDisplayMode::PerWord,
+                font_name: "Impact".to_string(),
+                font_size: 84,
+                bold: true,
+                uppercase: true,
+                text_color: [255, 255, 255],
+                highlight_color: [34, 197, 94],
+                outline_color: [0, 0, 0],
+                outline_width: 7.5,
+                shadow_depth: 3.5,
+                box_width_pct: 80.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 70.0,
+                timing_offset_sec: 0.0,
+            },
+        },
+        SubtitleTemplate {
+            id: "classic_karaoke",
+            name: "Classic Karaoke",
+            category: "Karaoke",
+            sample_words: ["Ayo", "Mulai"],
+            style: SubtitleStyleConfig::from_preset(SubtitleStylePreset::ClassicKaraoke),
+        },
+        SubtitleTemplate {
+            id: "word_pop_cyan",
+            name: "Word Pop",
+            category: "Energi",
+            sample_words: ["MANTAP", "JIWA"],
+            style: SubtitleStyleConfig::from_preset(SubtitleStylePreset::WordPop),
+        },
+        SubtitleTemplate {
+            id: "neon_gaming",
+            name: "Neon Gaming",
+            category: "Gaming",
+            sample_words: ["CLUTCH", "GGWP!"],
+            style: SubtitleStyleConfig {
+                preset: SubtitleStylePreset::TikTokViral,
+                display_mode: SubtitleDisplayMode::Cumulative,
+                font_name: "Trebuchet MS".to_string(),
+                font_size: 68,
+                bold: true,
+                uppercase: true,
+                text_color: [255, 255, 255],
+                highlight_color: [255, 60, 172],
+                outline_color: [30, 10, 60],
+                outline_width: 6.0,
+                shadow_depth: 3.0,
+                box_width_pct: 84.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 78.0,
+                timing_offset_sec: 0.0,
+            },
+        },
+        SubtitleTemplate {
+            id: "podcast_clean",
+            name: "Minimalist",
+            category: "Podcast",
+            sample_words: ["Cerita", "Menarik"],
+            style: SubtitleStyleConfig::from_preset(SubtitleStylePreset::Minimalist),
+        },
+        SubtitleTemplate {
+            id: "cinematic_gold",
+            name: "Cinematic Gold",
+            category: "Sinema",
+            sample_words: ["Momen", "Terbaik"],
+            style: SubtitleStyleConfig {
+                preset: SubtitleStylePreset::Minimalist,
+                display_mode: SubtitleDisplayMode::StaticSentence,
+                font_name: "Verdana".to_string(),
+                font_size: 58,
+                bold: true,
+                uppercase: false,
+                text_color: [255, 243, 196],
+                highlight_color: [245, 158, 11],
+                outline_color: [0, 0, 0],
+                outline_width: 4.0,
+                shadow_depth: 2.5,
+                box_width_pct: 86.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 82.0,
+                timing_offset_sec: 0.0,
+            },
+        },
+        SubtitleTemplate {
+            id: "breaking_red",
+            name: "Berita Cepat",
+            category: "Sorotan",
+            sample_words: ["INFO", "PENTING"],
+            style: SubtitleStyleConfig {
+                preset: SubtitleStylePreset::TikTokViral,
+                display_mode: SubtitleDisplayMode::Cumulative,
+                font_name: "Tahoma".to_string(),
+                font_size: 64,
+                bold: true,
+                uppercase: true,
+                text_color: [255, 255, 255],
+                highlight_color: [255, 77, 79],
+                outline_color: [0, 0, 0],
+                outline_width: 5.5,
+                shadow_depth: 2.5,
+                box_width_pct: 84.0,
+                pos_x_pct: 50.0,
+                pos_y_pct: 76.0,
+                timing_offset_sec: 0.0,
+            },
+        },
+    ]
 }
 
 /// Browser profile source for `yt-dlp --cookies-from-browser`.
@@ -795,10 +1243,15 @@ pub struct AppConfig {
     pub webcam_corner: WebcamCorner,
     pub subtitle_mode: SubtitleMode,
     pub subtitle_lang: SubtitleLang,
+    pub subtitle_style: SubtitleStyleConfig,
     pub browser_cookies: BrowserCookieSource,
     pub subfolder_per_video: bool,
     pub notify_sound: bool,
     pub enable_ejs_remote: bool,
+    pub max_parallel_renders: u8,
+    pub custom_export_dir: Option<PathBuf>,
+    pub copy_to_export_dir: bool,
+    pub auto_check_updates: bool,
     pub custom_ytdlp: Option<PathBuf>,
     pub custom_ffmpeg: Option<PathBuf>,
     pub custom_deno: Option<PathBuf>,
@@ -821,10 +1274,15 @@ impl Default for AppConfig {
             webcam_corner: WebcamCorner::AutoFace,
             subtitle_mode: SubtitleMode::Off,
             subtitle_lang: SubtitleLang::Id,
+            subtitle_style: SubtitleStyleConfig::default(),
             browser_cookies: BrowserCookieSource::None,
             subfolder_per_video: false,
             notify_sound: true,
             enable_ejs_remote: true,
+            max_parallel_renders: 0,
+            custom_export_dir: None,
+            copy_to_export_dir: false,
+            auto_check_updates: true,
             custom_ytdlp: None,
             custom_ffmpeg: None,
             custom_deno: None,
@@ -1036,5 +1494,50 @@ mod tests {
         // Switching back preserves Gemini key
         cfg.ai.provider = AiProvider::Gemini;
         assert_eq!(cfg.ai.api_key(AiProvider::Gemini), "AIza-test-key");
+    }
+
+    #[test]
+    fn test_subtitle_presets_and_languages() {
+        assert_eq!(SubtitleLang::ALL.len(), 17);
+        for lang in SubtitleLang::ALL {
+            assert!(!lang.label().is_empty());
+            assert!(!lang.ytdlp_code().is_empty());
+            assert!(!lang.whisper_code().is_empty());
+            assert!(!lang.whisper_prompt().is_empty());
+        }
+        assert_eq!(SubtitleLang::Auto.whisper_code(), "auto");
+        assert_eq!(SubtitleLang::Ja.whisper_code(), "ja");
+        assert_eq!(SubtitleLang::Ar.whisper_code(), "ar");
+
+        for preset in SubtitleStylePreset::ALL {
+            let mut style = SubtitleStyleConfig::from_preset(preset);
+            assert_eq!(style.preset, preset);
+            assert!(style.font_size >= 28 && style.font_size <= 120);
+            assert!((40.0..=96.0).contains(&style.box_width_pct));
+            style.timing_offset_sec = 0.75;
+            style.apply_preset(SubtitleStylePreset::Minimalist);
+            assert_eq!(style.preset, SubtitleStylePreset::Minimalist);
+            assert!((style.timing_offset_sec - 0.75).abs() < 1e-6);
+        }
+
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.max_parallel_renders, 0);
+        assert!(cfg.auto_check_updates);
+        assert!(!cfg.copy_to_export_dir);
+    }
+
+    #[test]
+    fn test_builtin_subtitle_templates_valid() {
+        let templates = builtin_subtitle_templates();
+        assert_eq!(templates.len(), 8);
+        let mut ids = std::collections::HashSet::new();
+        for tpl in templates {
+            assert!(ids.insert(tpl.id), "duplicate template id: {}", tpl.id);
+            assert!(!tpl.name.is_empty());
+            assert!(!tpl.category.is_empty());
+            let mut clamped = tpl.style.clone();
+            clamped.clamp_fields();
+            assert_eq!(clamped, tpl.style, "template {} exceeded safe bounds", tpl.id);
+        }
     }
 }

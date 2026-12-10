@@ -47,6 +47,7 @@ pub enum GpuEncoder {
     Nvenc,
     Amf,
     Qsv,
+    VideoToolbox,
     #[default]
     Cpu,
 }
@@ -61,6 +62,7 @@ impl GpuEncoder {
             GpuEncoder::Nvenc => "GPU NVENC",
             GpuEncoder::Amf => "GPU AMF",
             GpuEncoder::Qsv => "GPU QSV",
+            GpuEncoder::VideoToolbox => "GPU VT",
             GpuEncoder::Cpu => "CPU",
         }
     }
@@ -70,6 +72,7 @@ impl GpuEncoder {
             GpuEncoder::Nvenc => "NVIDIA NVENC",
             GpuEncoder::Amf => "AMD AMF",
             GpuEncoder::Qsv => "Intel QuickSync",
+            GpuEncoder::VideoToolbox => "Apple VideoToolbox",
             GpuEncoder::Cpu => "CPU (libx264)",
         }
     }
@@ -80,6 +83,7 @@ impl GpuEncoder {
             GpuEncoder::Nvenc => "h264_nvenc",
             GpuEncoder::Amf => "h264_amf",
             GpuEncoder::Qsv => "h264_qsv",
+            GpuEncoder::VideoToolbox => "h264_videotoolbox",
             GpuEncoder::Cpu => "libx264",
         }
     }
@@ -117,6 +121,14 @@ impl GpuEncoder {
                 "veryfast",
                 "-global_quality",
                 "21",
+                "-pix_fmt",
+                "yuv420p",
+            ],
+            GpuEncoder::VideoToolbox => &[
+                "-c:v",
+                "h264_videotoolbox",
+                "-b:v",
+                "6000k",
                 "-pix_fmt",
                 "yuv420p",
             ],
@@ -183,6 +195,18 @@ impl GpuEncoder {
                 "-b:a",
                 "192k",
             ],
+            GpuEncoder::VideoToolbox => &[
+                "-c:v",
+                "h264_videotoolbox",
+                "-b:v",
+                "6000k",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ],
             GpuEncoder::Cpu => &[
                 "-c:v",
                 "libx264",
@@ -224,10 +248,14 @@ impl GpuEncoder {
 
 /// Probes working hardware H.264 encoders by encoding a tiny 1-frame synthetic stream via FFmpeg.
 pub fn detect_gpu_encoders(ffmpeg_path: &Path) -> Vec<GpuEncoder> {
-    let candidates = [GpuEncoder::Nvenc, GpuEncoder::Amf, GpuEncoder::Qsv];
+    #[cfg(target_os = "macos")]
+    let candidates: &[GpuEncoder] = &[GpuEncoder::VideoToolbox];
+    #[cfg(not(target_os = "macos"))]
+    let candidates: &[GpuEncoder] = &[GpuEncoder::Nvenc, GpuEncoder::Amf, GpuEncoder::Qsv];
+
     let mut detected = Vec::new();
 
-    for enc in candidates {
+    for &enc in candidates {
         let mut cmd = Command::new(ffmpeg_path);
         cmd.args([
             "-hide_banner",
@@ -261,7 +289,19 @@ pub fn resolve_video_encoder(
     available_gpus: &[GpuEncoder],
 ) -> GpuEncoder {
     match pref {
-        VideoEncoderPreference::Auto => available_gpus.first().copied().unwrap_or(GpuEncoder::Cpu),
+        VideoEncoderPreference::Auto => {
+            for candidate in [
+                GpuEncoder::Nvenc,
+                GpuEncoder::Amf,
+                GpuEncoder::Qsv,
+                GpuEncoder::VideoToolbox,
+            ] {
+                if available_gpus.contains(&candidate) {
+                    return candidate;
+                }
+            }
+            GpuEncoder::Cpu
+        }
         VideoEncoderPreference::Nvenc => {
             if available_gpus.contains(&GpuEncoder::Nvenc) {
                 GpuEncoder::Nvenc
@@ -283,7 +323,91 @@ pub fn resolve_video_encoder(
                 GpuEncoder::Cpu
             }
         }
+        VideoEncoderPreference::VideoToolbox => {
+            if available_gpus.contains(&GpuEncoder::VideoToolbox) {
+                GpuEncoder::VideoToolbox
+            } else {
+                GpuEncoder::Cpu
+            }
+        }
         VideoEncoderPreference::Cpu => GpuEncoder::Cpu,
+    }
+}
+
+/// Fast OS-native query returning currently available physical RAM in MiB.
+pub fn detect_available_ram_mb() -> u64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_ext_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mut mem = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_ext_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut mem) };
+        if ok != 0 && mem.ull_avail_phys > 0 {
+            return mem.ull_avail_phys / (1024 * 1024);
+        }
+    }
+    8192
+}
+
+/// Computes how many clip/ratio renders can run simultaneously (1..=4) based on free RAM & encoder.
+pub fn compute_adaptive_parallel_render_limit(
+    configured_max: u8,
+    available_ram_mb: u64,
+    encoder: GpuEncoder,
+) -> usize {
+    let ram_cap: usize = if available_ram_mb < 4096 {
+        1
+    } else if available_ram_mb < 7680 {
+        2
+    } else if available_ram_mb < 11_776 {
+        3
+    } else {
+        4
+    };
+
+    let cpu_cap = if encoder == GpuEncoder::Cpu {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        (cores / 3).clamp(1, 4)
+    } else {
+        4
+    };
+
+    let safe_auto = ram_cap.min(cpu_cap).clamp(1, 4);
+    if configured_max == 0 {
+        safe_auto
+    } else {
+        let manual = (configured_max as usize).clamp(1, 4);
+        if available_ram_mb < 3072 {
+            1
+        } else {
+            manual.min(ram_cap.max(1))
+        }
     }
 }
 
@@ -1641,5 +1765,53 @@ mod tests {
         };
         assert!(all_ready_with_warnings.required_tools_ready());
         assert!(all_ready_with_warnings.missing_required_tools().is_empty());
+    }
+
+    #[test]
+    fn test_videotoolbox_and_adaptive_parallel_render_limit() {
+        assert_eq!(GpuEncoder::VideoToolbox.ffmpeg_codec(), "h264_videotoolbox");
+        assert!(GpuEncoder::VideoToolbox
+            .ffmpeg_video_args()
+            .contains(&"h264_videotoolbox"));
+        assert_eq!(
+            resolve_video_encoder(
+                VideoEncoderPreference::VideoToolbox,
+                &[GpuEncoder::VideoToolbox]
+            ),
+            GpuEncoder::VideoToolbox
+        );
+        assert_eq!(
+            resolve_video_encoder(VideoEncoderPreference::Auto, &[GpuEncoder::VideoToolbox]),
+            GpuEncoder::VideoToolbox
+        );
+
+        // Low free RAM caps at 1 even if user asked for 4
+        assert_eq!(
+            compute_adaptive_parallel_render_limit(0, 2500, GpuEncoder::Nvenc),
+            1
+        );
+        assert_eq!(
+            compute_adaptive_parallel_render_limit(4, 2500, GpuEncoder::Nvenc),
+            1
+        );
+        // Medium RAM -> 2..3
+        assert_eq!(
+            compute_adaptive_parallel_render_limit(0, 6000, GpuEncoder::Nvenc),
+            2
+        );
+        assert_eq!(
+            compute_adaptive_parallel_render_limit(0, 9500, GpuEncoder::Nvenc),
+            3
+        );
+        // High RAM -> 4 concurrent GPU renders
+        assert_eq!(
+            compute_adaptive_parallel_render_limit(0, 16_000, GpuEncoder::Nvenc),
+            4
+        );
+        assert_eq!(
+            compute_adaptive_parallel_render_limit(2, 16_000, GpuEncoder::Nvenc),
+            2
+        );
+        assert!(detect_available_ram_mb() > 0);
     }
 }

@@ -1,10 +1,11 @@
 use crate::captions::{
-    cleanup_whisper_temp_files, generate_capcut_ass, parse_vtt_to_srt, srt_to_timed_words,
+    cleanup_whisper_temp_files, generate_styled_ass, parse_vtt_to_srt, srt_to_timed_words,
     timed_words_to_srt, transcribe_clip_with_whisper, TimedWord, WHISPER_OUT_JSON, WHISPER_OUT_SRT,
     WHISPER_WAV_FILENAME,
 };
 use crate::config::{
-    AspectRatioMode, BrowserCookieSource, QualityPreset, SubtitleLang, SubtitleMode, WebcamCorner,
+    AspectRatioMode, BrowserCookieSource, QualityPreset, SubtitleLang, SubtitleMode,
+    SubtitleStyleConfig, WebcamCorner,
 };
 use crate::fast_dl::{
     cookie_header_from_ytdlp, download_clip_segments_fast, download_full_video_fast,
@@ -16,12 +17,13 @@ use crate::gaming::{
     GAMING_CAM_CMD_FILENAME,
 };
 use crate::local_video::{
-    execute_ratio_renders_batch, ratio_output_path, run_local_download_job, FfmpegRunError,
-    RatioRenderJob, SubtitleBurnSpec,
+    execute_ratio_renders_batch, finalize_rendered_clip_outputs, ratio_output_path,
+    run_local_download_job, FfmpegRunError, RatioRenderJob, SubtitleBurnSpec,
 };
 use crate::podcast::{
     analyze_podcast_speakers, format_sendcmd_script, CAM_CMD_FILENAME, PODCAST_AUTO_SPEAKER_VF,
 };
+use crate::projects::EditableClip;
 use crate::time_utils::{
     format_filename_time, format_ytdlp_timestamp, parse_progress_line, sanitize_filename,
     slice_and_shift_srt,
@@ -200,10 +202,14 @@ pub struct DownloadRequest {
     pub webcam_corner: WebcamCorner,
     pub subtitle_mode: SubtitleMode,
     pub subtitle_lang: SubtitleLang,
+    pub subtitle_style: SubtitleStyleConfig,
     pub browser_cookies: BrowserCookieSource,
     pub subfolder_per_video: bool,
     pub encoder: GpuEncoder,
     pub output_dir: PathBuf,
+    pub max_parallel_renders: u8,
+    pub custom_export_dir: Option<PathBuf>,
+    pub project_id: Option<String>,
     pub tools: ToolsState,
     pub enable_ejs_remote: bool,
     pub subtitle_tracks: Vec<SubtitleTrack>,
@@ -255,6 +261,7 @@ pub enum DownloadEvent {
         index: usize,
         output_path: Option<PathBuf>,
     },
+    ClipEditableReady(Box<EditableClip>),
     AllFinished {
         saved_count: usize,
         output_dir: PathBuf,
@@ -3370,6 +3377,11 @@ pub async fn run_download_job(
         };
 
         if is_audio || !src_path.is_file() {
+            if src_path.is_file() {
+                if let Some(export_dir) = req.custom_export_dir.as_deref() {
+                    let _ = crate::projects::copy_to_custom_export_dir(&src_path, export_dir);
+                }
+            }
             let _ = event_tx.send(DownloadEvent::PartFinished {
                 index: base_step_idx,
                 output_path: Some(src_path),
@@ -3377,12 +3389,27 @@ pub async fn run_download_job(
             continue;
         }
 
+        let is_clip_mode = matches!(req.mode, DownloadMode::Clips(_));
         let single_needs_postprocess = req.subtitle_mode != SubtitleMode::Off
             || ratios[0].uses_dynamic_filter(req.webcam_corner)
             || (clip_opt.is_none() && ratios[0].is_vertical())
             || ((used_safe_copy_fallback || skip_pass1_reencode) && ratios[0].is_vertical());
 
         if !multi_ratio && !single_needs_postprocess {
+            finalize_rendered_clip_outputs(
+                &req,
+                label,
+                &src_path,
+                &src_path,
+                ratios[0],
+                None,
+                &[],
+                expected_dur.unwrap_or(req.total_duration),
+                &[],
+                false,
+                is_clip_mode,
+                &event_tx,
+            );
             let _ = event_tx.send(DownloadEvent::PartFinished {
                 index: base_step_idx,
                 output_path: Some(src_path),
@@ -3457,10 +3484,12 @@ pub async fn run_download_job(
                 }
             }
 
-            if timed_words.is_empty() && req.subtitle_mode == SubtitleMode::CapCutAutoCaption {
+            if timed_words.is_empty() {
                 if let Some(ref srt_txt) = sliced_srt {
                     timed_words = srt_to_timed_words(srt_txt);
-                } else if !req.tools.whisper_ready() {
+                } else if req.subtitle_mode == SubtitleMode::CapCutAutoCaption
+                    && !req.tools.whisper_ready()
+                {
                     let _ = event_tx.send(DownloadEvent::Log(
                         "AI Caption tidak tersedia (video tanpa subtitle YouTube & Whisper AI belum terpasang di Alat)."
                             .to_string(),
@@ -3533,7 +3562,30 @@ pub async fn run_download_job(
             };
         }
 
+        let subtitle_burned = matches!(
+            req.subtitle_mode,
+            SubtitleMode::CapCutAutoCaption | SubtitleMode::BurnIn
+        ) && (!timed_words.is_empty() || sliced_srt.is_some());
+
+        // Preserve unburned/uncropped clean clip before single/multi-ratio framing or burn-in
+        let has_vertical = ratios.iter().any(|r| r.is_vertical());
+        let preburn_backup =
+            if (subtitle_burned || has_vertical) && is_clip_mode && req.project_id.is_some() {
+            let tmp_clean = effective_output_dir.join(format!("_clipper_preburn_{idx}.mp4"));
+            let _ = std::fs::remove_file(&tmp_clean);
+            if std::fs::copy(&src_path, &tmp_clean).is_ok() {
+                Some(tmp_clean)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut jobs: Vec<RatioRenderJob> = Vec::with_capacity(ratios.len());
+        let mut ratio_meta: Vec<(PathBuf, AspectRatioMode, Option<String>)> =
+            Vec::with_capacity(ratios.len());
+
         for (r_idx, &ratio) in ratios.iter().enumerate() {
             let step_idx = idx * ratios.len() + r_idx;
             let step_label = if multi_ratio {
@@ -3582,7 +3634,8 @@ pub async fn run_download_job(
             let mut temp_cleanup = Vec::new();
             let sub_spec = match req.subtitle_mode {
                 SubtitleMode::CapCutAutoCaption if !timed_words.is_empty() => {
-                    let ass_txt = generate_capcut_ass(&timed_words, ratio.is_vertical());
+                    let ass_txt =
+                        generate_styled_ass(&timed_words, &req.subtitle_style, ratio.is_vertical());
                     if std::fs::write(&tmp_ass_path, ass_txt).is_ok() {
                         temp_cleanup.push(tmp_ass_path);
                         Some(SubtitleBurnSpec::Ass(ass_name))
@@ -3607,6 +3660,7 @@ pub async fn run_download_job(
                 _ => None,
             };
 
+            ratio_meta.push((out_path.clone(), ratio, vf_base.clone()));
             jobs.push(RatioRenderJob {
                 step_idx,
                 step_label,
@@ -3626,16 +3680,19 @@ pub async fn run_download_job(
             *expected_dur,
             total_steps,
             jobs,
+            req.max_parallel_renders,
             &mut active_encoder,
             &event_tx,
             &mut cancel_rx,
         )
         .await;
 
-        let _ = std::fs::remove_file(&cmd_path);
-        let _ = std::fs::remove_file(&gaming_cmd_path);
-
         if let Err(err) = batch_res {
+            let _ = std::fs::remove_file(&cmd_path);
+            let _ = std::fs::remove_file(&gaming_cmd_path);
+            if let Some(ref backup) = preburn_backup {
+                let _ = std::fs::remove_file(backup);
+            }
             cleanup_temp_sub_fetches(&effective_output_dir);
             if multi_ratio {
                 let _ = std::fs::remove_file(&src_path);
@@ -3657,6 +3714,37 @@ pub async fn run_download_job(
             }
         }
 
+        for (out_path, ratio, vf_base) in &ratio_meta {
+            let clip_lbl = if multi_ratio {
+                format!("{label} [{}]", ratio.file_tag())
+            } else {
+                label.to_string()
+            };
+            let clean_ref = preburn_backup.as_deref().unwrap_or(out_path);
+            finalize_rendered_clip_outputs(
+                &req,
+                &clip_lbl,
+                out_path,
+                clean_ref,
+                *ratio,
+                vf_base.as_deref(),
+                &[
+                    (&cmd_path, CAM_CMD_FILENAME),
+                    (&gaming_cmd_path, GAMING_CAM_CMD_FILENAME),
+                ],
+                expected_dur.unwrap_or(req.total_duration),
+                &timed_words,
+                (subtitle_burned || ratio.is_vertical()) && preburn_backup.is_some(),
+                is_clip_mode,
+                &event_tx,
+            );
+        }
+
+        let _ = std::fs::remove_file(&cmd_path);
+        let _ = std::fs::remove_file(&gaming_cmd_path);
+        if let Some(ref backup) = preburn_backup {
+            let _ = std::fs::remove_file(backup);
+        }
         if multi_ratio {
             let _ = std::fs::remove_file(&src_path);
         }
@@ -3896,10 +3984,14 @@ mod tests {
             webcam_corner: WebcamCorner::BottomLeft,
             subtitle_mode: SubtitleMode::Off,
             subtitle_lang: SubtitleLang::IdEn,
+            subtitle_style: SubtitleStyleConfig::default(),
             browser_cookies: BrowserCookieSource::None,
             subfolder_per_video: false,
             encoder: GpuEncoder::Cpu,
             output_dir: PathBuf::from(r"D:\Videos\Clipper"),
+            max_parallel_renders: 0,
+            custom_export_dir: None,
+            project_id: None,
             tools,
             enable_ejs_remote: true,
             subtitle_tracks: Vec::new(),

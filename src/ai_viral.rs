@@ -556,10 +556,14 @@ async fn fetch_subtitle_via_ytdlp_temp(
         .map_err(|e| format!("Gagal membuat folder sementara subtitle: {e}"))?;
     let _guard = TempDirGuard(temp_dir.clone());
 
-    let sub_langs = match preferred_lang {
-        SubtitleLang::Id | SubtitleLang::IdEn => "id,en,id.*,en.*",
-        SubtitleLang::En => "en,id,en.*,id.*",
+    let sub_langs_owned = match preferred_lang {
+        SubtitleLang::Id | SubtitleLang::IdEn | SubtitleLang::Auto => {
+            "id,en,id.*,en.*".to_string()
+        }
+        SubtitleLang::En => "en,id,en.*,id.*".to_string(),
+        other => format!("{c},{c}.*,en,id", c = other.whisper_code()),
     };
+    let sub_langs = sub_langs_owned.as_str();
     let out_tmpl = temp_dir.join("sub.%(ext)s");
     let mut args = build_base_args(tools, enable_ejs_remote, cookies);
     args.extend([

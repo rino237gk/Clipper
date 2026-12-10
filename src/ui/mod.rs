@@ -1,5 +1,6 @@
 pub mod app;
 pub mod assets;
+pub mod editor_view;
 pub mod timeline;
 
 use crate::ui::assets::icon_image;
@@ -283,4 +284,383 @@ pub fn step_circle(ui: &mut Ui, num: &str, title: &str, subtitle: &str, pal: &Pa
             ui.label(egui::RichText::new(subtitle).size(11.0).color(pal.muted));
         });
     });
+}
+
+/// Crisp vector-painted media/editor symbols (avoids missing Unicode glyph boxes on Windows).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaIcon {
+    Play,
+    Pause,
+    Stop,
+    VolumeOn,
+    VolumeOff,
+    Loop,
+    Expand,
+    Undo,
+    Redo,
+    SplitCut,
+    Trash,
+    ZoomIn,
+    ZoomOut,
+}
+
+pub fn draw_media_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    icon: MediaIcon,
+    color: Color32,
+) {
+    let r = radius.max(4.0_f32);
+    let sw = (r * 0.22_f32).clamp(1.3_f32, 2.2_f32);
+    let stroke = Stroke::new(sw, color);
+
+    match icon {
+        MediaIcon::Play => {
+            let pts = vec![
+                Pos2::new(center.x - r * 0.42_f32, center.y - r * 0.62_f32),
+                Pos2::new(center.x + r * 0.68_f32, center.y),
+                Pos2::new(center.x - r * 0.42_f32, center.y + r * 0.62_f32),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        MediaIcon::Pause => {
+            let bar_w = (r * 0.34_f32).max(2.2_f32);
+            let half_h = r * 0.58_f32;
+            let gap = r * 0.22_f32;
+            let left = Rect::from_min_max(
+                Pos2::new(center.x - gap - bar_w, center.y - half_h),
+                Pos2::new(center.x - gap, center.y + half_h),
+            );
+            let right = Rect::from_min_max(
+                Pos2::new(center.x + gap, center.y - half_h),
+                Pos2::new(center.x + gap + bar_w, center.y + half_h),
+            );
+            painter.rect_filled(left, CornerRadius::same(1), color);
+            painter.rect_filled(right, CornerRadius::same(1), color);
+        }
+        MediaIcon::Stop => {
+            let sq = Rect::from_center_size(center, Vec2::splat(r * 1.08_f32));
+            painter.rect_filled(sq, CornerRadius::same(2), color);
+        }
+        MediaIcon::VolumeOn => {
+            let spk = vec![
+                Pos2::new(center.x - r * 0.72_f32, center.y - r * 0.26_f32),
+                Pos2::new(center.x - r * 0.35_f32, center.y - r * 0.26_f32),
+                Pos2::new(center.x + r * 0.05_f32, center.y - r * 0.62_f32),
+                Pos2::new(center.x + r * 0.05_f32, center.y + r * 0.62_f32),
+                Pos2::new(center.x - r * 0.35_f32, center.y + r * 0.26_f32),
+                Pos2::new(center.x - r * 0.72_f32, center.y + r * 0.26_f32),
+            ];
+            painter.add(egui::Shape::convex_polygon(spk, color, Stroke::NONE));
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.32_f32, center.y - r * 0.28_f32),
+                    Pos2::new(center.x + r * 0.42_f32, center.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.42_f32, center.y),
+                    Pos2::new(center.x + r * 0.32_f32, center.y + r * 0.28_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.56_f32, center.y - r * 0.50_f32),
+                    Pos2::new(center.x + r * 0.72_f32, center.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.72_f32, center.y),
+                    Pos2::new(center.x + r * 0.56_f32, center.y + r * 0.50_f32),
+                ],
+                stroke,
+            );
+        }
+        MediaIcon::VolumeOff => {
+            let spk = vec![
+                Pos2::new(center.x - r * 0.72_f32, center.y - r * 0.26_f32),
+                Pos2::new(center.x - r * 0.35_f32, center.y - r * 0.26_f32),
+                Pos2::new(center.x + r * 0.02_f32, center.y - r * 0.60_f32),
+                Pos2::new(center.x + r * 0.02_f32, center.y + r * 0.60_f32),
+                Pos2::new(center.x - r * 0.35_f32, center.y + r * 0.26_f32),
+                Pos2::new(center.x - r * 0.72_f32, center.y + r * 0.26_f32),
+            ];
+            painter.add(egui::Shape::convex_polygon(spk, color, Stroke::NONE));
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.24_f32, center.y - r * 0.30_f32),
+                    Pos2::new(center.x + r * 0.72_f32, center.y + r * 0.30_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.72_f32, center.y - r * 0.30_f32),
+                    Pos2::new(center.x + r * 0.24_f32, center.y + r * 0.30_f32),
+                ],
+                stroke,
+            );
+        }
+        MediaIcon::Loop => {
+            let loop_r = Rect::from_center_size(center, Vec2::new(r * 1.38_f32, r * 0.92_f32));
+            painter.rect_stroke(loop_r, CornerRadius::same(4), stroke, egui::StrokeKind::Middle);
+            let top_tip = Pos2::new(loop_r.right() - r * 0.14_f32, loop_r.top());
+            painter.line_segment(
+                [top_tip, Pos2::new(top_tip.x - r * 0.28_f32, top_tip.y - r * 0.22_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [top_tip, Pos2::new(top_tip.x - r * 0.28_f32, top_tip.y + r * 0.22_f32)],
+                stroke,
+            );
+            let bot_tip = Pos2::new(loop_r.left() + r * 0.14_f32, loop_r.bottom());
+            painter.line_segment(
+                [bot_tip, Pos2::new(bot_tip.x + r * 0.28_f32, bot_tip.y - r * 0.22_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [bot_tip, Pos2::new(bot_tip.x + r * 0.28_f32, bot_tip.y + r * 0.22_f32)],
+                stroke,
+            );
+        }
+        MediaIcon::Expand => {
+            let arm = r * 0.36_f32;
+            let k = r * 0.62_f32;
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0_f32, -1.0_f32), (-1.0_f32, 1.0_f32), (1.0_f32, 1.0_f32)] {
+                let corner = Pos2::new(center.x + sx * k, center.y + sy * k);
+                painter.line_segment([corner, Pos2::new(corner.x - sx * arm, corner.y)], stroke);
+                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * arm)], stroke);
+            }
+        }
+        MediaIcon::Undo => {
+            let tip = Pos2::new(center.x - r * 0.65_f32, center.y - r * 0.18_f32);
+            painter.line_segment(
+                [tip, Pos2::new(center.x + r * 0.35_f32, center.y - r * 0.18_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.35_f32, center.y - r * 0.18_f32),
+                    Pos2::new(center.x + r * 0.56_f32, center.y + r * 0.10_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.56_f32, center.y + r * 0.10_f32),
+                    Pos2::new(center.x + r * 0.30_f32, center.y + r * 0.48_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.30_f32, center.y + r * 0.48_f32),
+                    Pos2::new(center.x - r * 0.15_f32, center.y + r * 0.48_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [tip, Pos2::new(tip.x + r * 0.28_f32, tip.y - r * 0.28_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [tip, Pos2::new(tip.x + r * 0.28_f32, tip.y + r * 0.28_f32)],
+                stroke,
+            );
+        }
+        MediaIcon::Redo => {
+            let tip = Pos2::new(center.x + r * 0.65_f32, center.y - r * 0.18_f32);
+            painter.line_segment(
+                [tip, Pos2::new(center.x - r * 0.35_f32, center.y - r * 0.18_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.35_f32, center.y - r * 0.18_f32),
+                    Pos2::new(center.x - r * 0.56_f32, center.y + r * 0.10_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.56_f32, center.y + r * 0.10_f32),
+                    Pos2::new(center.x - r * 0.30_f32, center.y + r * 0.48_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.30_f32, center.y + r * 0.48_f32),
+                    Pos2::new(center.x + r * 0.15_f32, center.y + r * 0.48_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [tip, Pos2::new(tip.x - r * 0.28_f32, tip.y - r * 0.28_f32)],
+                stroke,
+            );
+            painter.line_segment(
+                [tip, Pos2::new(tip.x - r * 0.28_f32, tip.y + r * 0.28_f32)],
+                stroke,
+            );
+        }
+        MediaIcon::SplitCut => {
+            // CapCut-style split mark: vertical cut blade + flanking bracket halves
+            painter.line_segment(
+                [
+                    Pos2::new(center.x, center.y - r * 0.72_f32),
+                    Pos2::new(center.x, center.y + r * 0.72_f32),
+                ],
+                Stroke::new((sw * 1.15_f32).clamp(1.6_f32, 2.5_f32), color),
+            );
+            let h = r * 0.44_f32;
+            let w = r * 0.34_f32;
+            let gx = r * 0.24_f32;
+            // Left bracket
+            painter.line_segment(
+                [Pos2::new(center.x - gx, center.y - h), Pos2::new(center.x - gx - w, center.y - h)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x - gx - w, center.y - h), Pos2::new(center.x - gx - w, center.y + h)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x - gx - w, center.y + h), Pos2::new(center.x - gx, center.y + h)],
+                stroke,
+            );
+            // Right bracket
+            painter.line_segment(
+                [Pos2::new(center.x + gx, center.y - h), Pos2::new(center.x + gx + w, center.y - h)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x + gx + w, center.y - h), Pos2::new(center.x + gx + w, center.y + h)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(center.x + gx + w, center.y + h), Pos2::new(center.x + gx, center.y + h)],
+                stroke,
+            );
+        }
+        MediaIcon::Trash => {
+            // Lid + handle
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.24_f32, center.y - r * 0.58_f32),
+                    Pos2::new(center.x + r * 0.24_f32, center.y - r * 0.58_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.58_f32, center.y - r * 0.38_f32),
+                    Pos2::new(center.x + r * 0.58_f32, center.y - r * 0.38_f32),
+                ],
+                stroke,
+            );
+            let body = Rect::from_min_max(
+                Pos2::new(center.x - r * 0.42_f32, center.y - r * 0.34_f32),
+                Pos2::new(center.x + r * 0.42_f32, center.y + r * 0.58_f32),
+            );
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.14_f32, center.y - r * 0.12_f32),
+                    Pos2::new(center.x - r * 0.14_f32, center.y + r * 0.36_f32),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + r * 0.14_f32, center.y - r * 0.12_f32),
+                    Pos2::new(center.x + r * 0.14_f32, center.y + r * 0.36_f32),
+                ],
+                stroke,
+            );
+        }
+        MediaIcon::ZoomIn => {
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.48_f32, center.y),
+                    Pos2::new(center.x + r * 0.48_f32, center.y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(center.x, center.y - r * 0.48_f32),
+                    Pos2::new(center.x, center.y + r * 0.48_f32),
+                ],
+                stroke,
+            );
+        }
+        MediaIcon::ZoomOut => {
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.48_f32, center.y),
+                    Pos2::new(center.x + r * 0.48_f32, center.y),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
+/// Renders a symbol-only compact icon button with crisp vector geometry.
+pub fn vector_icon_button(
+    ui: &mut Ui,
+    icon: MediaIcon,
+    size: Vec2,
+    active: bool,
+    accent_fill: bool,
+    pal: &Palette,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    let painter = ui.painter();
+
+    let bg = if !enabled {
+        Color32::from_rgba_unmultiplied(pal.control.r(), pal.control.g(), pal.control.b(), 130)
+    } else if accent_fill || active {
+        if response.hovered() {
+            Color32::from_rgb(232, 255, 92)
+        } else {
+            pal.accent
+        }
+    } else if response.hovered() {
+        pal.control_hover
+    } else {
+        pal.control
+    };
+
+    let border = if accent_fill || active {
+        Stroke::NONE
+    } else if response.hovered() && enabled {
+        Stroke::new(1.0_f32, pal.muted)
+    } else {
+        Stroke::new(1.0_f32, pal.control_border)
+    };
+
+    painter.rect(rect, CornerRadius::same(7), bg, border, egui::StrokeKind::Inside);
+
+    let fg = if !enabled {
+        pal.micro
+    } else if accent_fill || active {
+        pal.accent_text
+    } else if response.hovered() {
+        pal.text
+    } else {
+        pal.muted
+    };
+
+    let r = (size.x.min(size.y) * 0.30_f32).clamp(5.0_f32, 9.0_f32);
+    draw_media_icon(painter, rect.center(), r, icon, fg);
+    response
 }

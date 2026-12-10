@@ -1,6 +1,6 @@
 [package]
 name = "clipper"
-version = "0.2.0"
+version = "0.8.3"
 edition = "2021"
 description = "Aplikasi desktop ringan untuk mengunduh video atau potongan bagian YouTube menggunakan yt-dlp, ffmpeg, dan deno"
 

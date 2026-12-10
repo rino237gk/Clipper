@@ -3,15 +3,19 @@
 mod ai_viral;
 mod captions;
 mod config;
+mod editor;
 mod fast_dl;
 mod gaming;
 mod local_ai;
 mod local_video;
 mod podcast;
 mod preview_player;
+mod projects;
+mod storage;
 mod time_utils;
 mod tools;
 mod ui;
+mod updater;
 mod ytdlp;
 
 use image::imageops::FilterType;
