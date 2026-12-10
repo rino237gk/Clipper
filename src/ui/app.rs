@@ -49,9 +49,11 @@ use crate::time_utils::{
 };
 use crate::tools::{
     compute_adaptive_parallel_render_limit, delete_file, detect_available_ram_mb,
-    detect_gpu_encoders, install_deno, install_ffmpeg, install_or_update_ytdlp, install_whisper_ai,
-    open_file_default, open_folder_in_explorer, play_completion_sound, resolve_video_encoder,
-    reveal_file_in_explorer, GpuEncoder, ToolInstallProgress, ToolStatus, ToolsState,
+    detect_gpu_encoders, detect_windows_shortcuts, install_deno, install_ffmpeg,
+    install_or_update_ytdlp, install_whisper_ai, open_file_default, open_folder_in_explorer,
+    play_completion_sound, resolve_video_encoder, reveal_file_in_explorer,
+    run_windows_shortcut_action, GpuEncoder, ToolInstallProgress, ToolStatus, ToolsState,
+    WindowsShortcutAction, WindowsShortcutStatus,
 };
 use crate::ui::assets::{icon_image, UiAssets};
 use crate::ui::editor_view::{
@@ -320,6 +322,10 @@ enum BgMsg {
         status: String,
     },
     UpdateDownloadReady(Result<PathBuf, String>),
+    WindowsShortcutDone {
+        status: WindowsShortcutStatus,
+        result: Result<String, String>,
+    },
 }
 
 pub struct ClipperApp {
@@ -438,6 +444,9 @@ pub struct ClipperApp {
     update_status_text: String,
     update_error: Option<String>,
     last_update_check_done: bool,
+    shortcut_status: WindowsShortcutStatus,
+    shortcut_busy: bool,
+    shortcut_feedback: Option<(bool, String)>,
 }
 
 impl ClipperApp {
@@ -560,6 +569,9 @@ impl ClipperApp {
             update_status_text: String::new(),
             update_error: None,
             last_update_check_done: false,
+            shortcut_status: detect_windows_shortcuts(),
+            shortcut_busy: false,
+            shortcut_feedback: None,
         };
         app.refresh_results_cache();
         app.start_probe_gpu_encoders(&cc.egui_ctx);
@@ -1506,6 +1518,14 @@ impl ClipperApp {
                         }
                     }
                 }
+                BgMsg::WindowsShortcutDone { status, result } => {
+                    self.shortcut_busy = false;
+                    self.shortcut_status = status;
+                    self.shortcut_feedback = Some(match result {
+                        Ok(msg) => (true, msg),
+                        Err(err) => (false, err),
+                    });
+                }
             }
         }
     }
@@ -2333,6 +2353,33 @@ impl ClipperApp {
         });
     }
 
+    fn start_windows_shortcut_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: WindowsShortcutAction,
+    ) {
+        if self.shortcut_busy {
+            return;
+        }
+        self.shortcut_busy = true;
+        self.shortcut_feedback = None;
+        let tx = self.bg_tx.clone();
+        let ctx_c = ctx.clone();
+        self.rt.spawn(async move {
+            let (status, result) =
+                tokio::task::spawn_blocking(move || run_windows_shortcut_action(action))
+                    .await
+                    .unwrap_or_else(|e| {
+                        (
+                            detect_windows_shortcuts(),
+                            Err(format!("Proses shortcut dibatalkan: {e}")),
+                        )
+                    });
+            let _ = tx.send(BgMsg::WindowsShortcutDone { status, result });
+            ctx_c.request_repaint();
+        });
+    }
+
     fn refresh_results_cache(&mut self) {
         let mut items: Vec<(SystemTime, ResultFileEntry)> = Vec::new();
         let mut dirs_to_scan: Vec<(Option<String>, PathBuf)> =
@@ -2971,6 +3018,7 @@ impl ClipperApp {
 
     fn open_settings_at(&mut self, tab: SettingsTab) {
         self.settings_tab = tab;
+        self.shortcut_status = detect_windows_shortcuts();
         self.show_settings = true;
     }
 
@@ -3554,6 +3602,7 @@ impl ClipperApp {
                     .on_hover_text("Pengaturan Alat, AI & Preferensi")
                     .clicked()
                     {
+                        self.shortcut_status = detect_windows_shortcuts();
                         self.show_settings = true;
                     }
                 });
@@ -9254,6 +9303,135 @@ impl ClipperApp {
                     .color(pal.text),
                 );
             });
+        });
+
+        ui.add_space(8.0);
+        settings_card(pal).show(ui, |ui| {
+            ui.label(
+                RichText::new("Integrasi Windows (Start Menu & Desktop)")
+                    .size(13.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Tambahkan Clipper ke Start Menu agar bisa dicari lewat tombol Windows (Win) seperti aplikasi terinstal.",
+                )
+                .size(11.5)
+                .color(pal.muted),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                if self.shortcut_status.start_menu_installed {
+                    ui.label(
+                        RichText::new("✓ Terpasang di Start Menu (bisa dicari lewat tombol Windows)")
+                            .size(11.5)
+                            .strong()
+                            .color(STATUS_GREEN),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("○ Belum terpasang di Start Menu")
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.shortcut_busy {
+                        ui.spinner();
+                    } else if self.shortcut_status.start_menu_installed {
+                        if ui.add(secondary_button("Hapus", pal)).clicked() {
+                            self.start_windows_shortcut_action(
+                                ctx,
+                                WindowsShortcutAction::RemoveStartMenu,
+                            );
+                        }
+                        if ui.add(secondary_button("Perbarui Lokasi", pal)).clicked() {
+                            self.start_windows_shortcut_action(
+                                ctx,
+                                WindowsShortcutAction::InstallStartMenu,
+                            );
+                        }
+                    } else if ui.add(lime_button("Tambahkan ke Start Menu")).clicked() {
+                        self.start_windows_shortcut_action(
+                            ctx,
+                            WindowsShortcutAction::InstallStartMenu,
+                        );
+                    }
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if self.shortcut_status.desktop_installed {
+                    ui.label(
+                        RichText::new("✓ Shortcut Desktop terpasang")
+                            .size(11.5)
+                            .strong()
+                            .color(STATUS_GREEN),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("○ Belum ada shortcut di Desktop")
+                            .size(11.5)
+                            .color(pal.muted),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !self.shortcut_busy {
+                        if self.shortcut_status.desktop_installed {
+                            if ui.add(secondary_button("Hapus Desktop", pal)).clicked() {
+                                self.start_windows_shortcut_action(
+                                    ctx,
+                                    WindowsShortcutAction::RemoveDesktop,
+                                );
+                            }
+                            if ui.add(secondary_button("Perbarui", pal)).clicked() {
+                                self.start_windows_shortcut_action(
+                                    ctx,
+                                    WindowsShortcutAction::InstallDesktop,
+                                );
+                            }
+                        } else if ui.add(secondary_button("+ Shortcut Desktop", pal)).clicked() {
+                            self.start_windows_shortcut_action(
+                                ctx,
+                                WindowsShortcutAction::InstallDesktop,
+                            );
+                        }
+                    }
+                });
+            });
+
+            if let Some((ok, ref msg)) = self.shortcut_feedback {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(msg)
+                        .size(11.5)
+                        .color(if ok { STATUS_GREEN } else { STATUS_RED }),
+                );
+            }
+
+            if let Some(ref exe) = self.shortcut_status.current_exe {
+                ui.add_space(6.0);
+                if self.shortcut_status.is_temporary_or_dev_exe {
+                    ui.label(
+                        RichText::new(format!(
+                            "Catatan: File aplikasi saat ini berjalan dari folder sementara/Downloads/dev ({}). Disarankan memindahkannya ke folder permanen (mis. C:\\Apps\\Clipper\\) lalu klik \"Perbarui Lokasi\" agar shortcut tidak putus.",
+                            exe.display()
+                        ))
+                        .size(11.0)
+                        .color(STATUS_AMBER),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("Lokasi exe: {}", exe.display()))
+                            .monospace()
+                            .size(10.5)
+                            .color(pal.micro),
+                    );
+                }
+            }
         });
 
         ui.add_space(8.0);

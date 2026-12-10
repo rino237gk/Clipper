@@ -1517,6 +1517,216 @@ pub fn play_completion_sound() {
     }
 }
 
+/// Detected status of Clipper's Windows Start Menu & Desktop shortcuts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsShortcutStatus {
+    pub start_menu_path: Option<PathBuf>,
+    pub start_menu_installed: bool,
+    pub desktop_path: Option<PathBuf>,
+    pub desktop_installed: bool,
+    pub current_exe: Option<PathBuf>,
+    pub is_temporary_or_dev_exe: bool,
+}
+
+/// Action requested for managing Windows shortcuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsShortcutAction {
+    InstallStartMenu,
+    RemoveStartMenu,
+    InstallDesktop,
+    RemoveDesktop,
+}
+
+/// Returns `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Clipper.lnk` on Windows.
+pub fn start_menu_shortcut_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Clipper.lnk")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns the user's `Desktop\Clipper.lnk` path on Windows.
+pub fn desktop_shortcut_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        directories::UserDirs::new()
+            .and_then(|u| u.desktop_dir().map(|d| d.join("Clipper.lnk")))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|p| PathBuf::from(p).join("Desktop").join("Clipper.lnk"))
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Returns true when the executable resides inside a temporary, Downloads, or Cargo build folder.
+pub fn is_temporary_or_dev_exe_path(path: &Path) -> bool {
+    let norm = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    norm.contains("\\downloads\\")
+        || norm.contains("\\temp\\")
+        || norm.contains("\\tmp\\")
+        || norm.contains("\\target\\debug\\")
+        || norm.contains("\\target\\release\\")
+}
+
+/// Inspects Start Menu & Desktop shortcuts along with the running executable path.
+pub fn detect_windows_shortcuts() -> WindowsShortcutStatus {
+    let start_menu_path = start_menu_shortcut_path();
+    let start_menu_installed = start_menu_path.as_ref().is_some_and(|p| p.is_file());
+    let desktop_path = desktop_shortcut_path();
+    let desktop_installed = desktop_path.as_ref().is_some_and(|p| p.is_file());
+    let current_exe = std::env::current_exe().ok();
+    let is_temporary_or_dev_exe = current_exe
+        .as_deref()
+        .is_some_and(is_temporary_or_dev_exe_path);
+
+    WindowsShortcutStatus {
+        start_menu_path,
+        start_menu_installed,
+        desktop_path,
+        desktop_installed,
+        current_exe,
+        is_temporary_or_dev_exe,
+    }
+}
+
+/// Creates or overwrites a Windows `.lnk` shortcut via `WScript.Shell` using env-var parameters.
+pub fn create_windows_shortcut(lnk_path: &Path, target_exe: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        if !target_exe.is_file() {
+            return Err(format!(
+                "File aplikasi tidak ditemukan di \"{}\".",
+                target_exe.display()
+            ));
+        }
+        if let Some(parent) = lnk_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Gagal menyiapkan folder shortcut \"{}\": {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let work_dir = target_exe.parent().unwrap_or_else(|| Path::new("."));
+        let script = "$ws = New-Object -ComObject WScript.Shell; \
+                      $sc = $ws.CreateShortcut($env:CLIPPER_LNK_PATH); \
+                      $sc.TargetPath = $env:CLIPPER_EXE_PATH; \
+                      $sc.WorkingDirectory = $env:CLIPPER_WORK_DIR; \
+                      $sc.IconLocation = ($env:CLIPPER_EXE_PATH + ',0'); \
+                      $sc.Description = 'Clipper - Studio Potong Video YouTube & Lokal'; \
+                      $sc.Save()";
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ]);
+        cmd.env("CLIPPER_LNK_PATH", lnk_path.as_os_str());
+        cmd.env("CLIPPER_EXE_PATH", target_exe.as_os_str());
+        cmd.env("CLIPPER_WORK_DIR", work_dir.as_os_str());
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Gagal menjalankan PowerShell untuk membuat shortcut: {e}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("kode keluar {}", output.status)
+            } else {
+                stderr.chars().take(220).collect()
+            };
+            return Err(format!("Gagal membuat shortcut Windows: {detail}"));
+        }
+        if !lnk_path.is_file() {
+            return Err(format!(
+                "Shortcut gagal tersimpan di \"{}\".",
+                lnk_path.display()
+            ));
+        }
+        Ok(lnk_path.to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (lnk_path, target_exe);
+        Err("Fitur shortcut Windows hanya tersedia di Windows.".to_string())
+    }
+}
+
+/// Removes an existing `.lnk` shortcut if present.
+pub fn remove_windows_shortcut(lnk_path: &Path) -> Result<(), String> {
+    if lnk_path.exists() {
+        std::fs::remove_file(lnk_path).map_err(|e| {
+            format!(
+                "Gagal menghapus shortcut \"{}\": {e}",
+                lnk_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Executes a Start Menu or Desktop shortcut action and returns the refreshed status.
+pub fn run_windows_shortcut_action(
+    action: WindowsShortcutAction,
+) -> (WindowsShortcutStatus, Result<String, String>) {
+    let result = match action {
+        WindowsShortcutAction::InstallStartMenu => match (
+            start_menu_shortcut_path(),
+            std::env::current_exe().map_err(|e| format!("Gagal mendeteksi lokasi exe: {e}")),
+        ) {
+            (Some(lnk), Ok(exe)) => create_windows_shortcut(&lnk, &exe).map(|_| {
+                "✓ Clipper berhasil ditambahkan ke Start Menu! Tekan tombol Windows lalu ketik \"Clipper\"."
+                    .to_string()
+            }),
+            (None, _) => Err("Folder Start Menu (%APPDATA%) tidak ditemukan.".to_string()),
+            (_, Err(e)) => Err(e),
+        },
+        WindowsShortcutAction::RemoveStartMenu => match start_menu_shortcut_path() {
+            Some(lnk) => remove_windows_shortcut(&lnk)
+                .map(|_| "✓ Shortcut Clipper di Start Menu telah dihapus.".to_string()),
+            None => Err("Folder Start Menu (%APPDATA%) tidak ditemukan.".to_string()),
+        },
+        WindowsShortcutAction::InstallDesktop => match (
+            desktop_shortcut_path(),
+            std::env::current_exe().map_err(|e| format!("Gagal mendeteksi lokasi exe: {e}")),
+        ) {
+            (Some(lnk), Ok(exe)) => create_windows_shortcut(&lnk, &exe)
+                .map(|_| "✓ Shortcut Clipper berhasil dibuat di Desktop.".to_string()),
+            (None, _) => Err("Folder Desktop pengguna tidak ditemukan.".to_string()),
+            (_, Err(e)) => Err(e),
+        },
+        WindowsShortcutAction::RemoveDesktop => match desktop_shortcut_path() {
+            Some(lnk) => remove_windows_shortcut(&lnk)
+                .map(|_| "✓ Shortcut Clipper di Desktop telah dihapus.".to_string()),
+            None => Err("Folder Desktop pengguna tidak ditemukan.".to_string()),
+        },
+    };
+    (detect_windows_shortcuts(), result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1813,5 +2023,58 @@ mod tests {
             2
         );
         assert!(detect_available_ram_mb() > 0);
+    }
+
+    #[test]
+    fn test_is_temporary_or_dev_exe_path() {
+        assert!(is_temporary_or_dev_exe_path(Path::new(
+            r"C:\Users\u\Downloads\clipper.exe"
+        )));
+        assert!(is_temporary_or_dev_exe_path(Path::new(
+            r"D:\rust\Clipper\target\debug\clipper.exe"
+        )));
+        assert!(is_temporary_or_dev_exe_path(Path::new(
+            r"D:\rust\Clipper\target\release\clipper.exe"
+        )));
+        assert!(!is_temporary_or_dev_exe_path(Path::new(
+            r"C:\Apps\Clipper\clipper.exe"
+        )));
+        assert!(!is_temporary_or_dev_exe_path(Path::new(
+            r"C:\Users\u\AppData\Local\Programs\Clipper\clipper.exe"
+        )));
+    }
+
+    #[test]
+    fn test_detect_windows_shortcuts_runs_cleanly() {
+        let status = detect_windows_shortcuts();
+        #[cfg(windows)]
+        {
+            if let Some(ref path) = status.start_menu_path {
+                assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("Clipper.lnk"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = status;
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_create_and_remove_windows_shortcut_in_temp_dir() {
+        let exe = std::env::current_exe().expect("current_exe should exist");
+        let lnk = std::env::temp_dir()
+            .join(format!("clipper_test_shortcut_{}.lnk", std::process::id()));
+        let _ = remove_windows_shortcut(&lnk);
+
+        let created = create_windows_shortcut(&lnk, &exe)
+            .expect("PowerShell WScript.Shell should create .lnk shortcut");
+        assert_eq!(created, lnk);
+        assert!(lnk.is_file());
+        let meta = std::fs::metadata(&lnk).expect("shortcut metadata");
+        assert!(meta.len() > 0);
+
+        remove_windows_shortcut(&lnk).expect("remove_windows_shortcut should succeed");
+        assert!(!lnk.exists());
     }
 }
