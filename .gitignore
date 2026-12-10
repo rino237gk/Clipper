@@ -65,6 +65,8 @@ cookies.txt
 *.swo
 *~
 .cursor/
+.agent/
+.agents/
 
 # ==========================================
 # OS metadata
